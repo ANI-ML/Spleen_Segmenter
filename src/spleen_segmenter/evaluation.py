@@ -76,6 +76,11 @@ def _index_nifti(directory: str | Path) -> dict[str, Path]:
     return indexed
 
 
+def list_nifti_cases(directory: str | Path) -> dict[str, Path]:
+    """Index NIfTI files in a directory by basename stem."""
+    return _index_nifti(directory)
+
+
 def pair_cases(
     ct_dir: str | Path,
     reference_dir: str | Path,

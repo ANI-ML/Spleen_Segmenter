@@ -17,9 +17,36 @@ from typing import Any, BinaryIO
 
 import requests
 from requests.adapters import HTTPAdapter
+from requests.auth import HTTPBasicAuth
+from requests.exceptions import HTTPError
 from urllib3.util.retry import Retry
 
 _SAFE_CASE_ID = re.compile(r"[^A-Za-z0-9._-]+")
+_SERIES_FIND_TAGS = {
+    "Modality",
+    "SeriesDescription",
+    "SeriesNumber",
+    "SeriesInstanceUID",
+    "ProtocolName",
+    "BodyPartExamined",
+    "Manufacturer",
+    "ManufacturerModelName",
+}
+
+
+def _orthanc_error_detail(response: requests.Response | None) -> str:
+    if response is None:
+        return ""
+    try:
+        payload = response.json()
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    message = payload.get("Message") or payload.get("OrthancError")
+    if isinstance(message, str) and message.strip():
+        return f": {message.strip()[:300]}"
+    return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +96,7 @@ class OrthancClient:
         self.session = requests.Session()
         self.session.verify = verify_tls
         if username:
-            self.session.auth = (username, password)
+            self.session.auth = HTTPBasicAuth(username, password)
         retries = Retry(
             total=3,
             connect=3,
@@ -83,13 +110,35 @@ class OrthancClient:
         self.session.mount("http://", HTTPAdapter(max_retries=retries))
 
     def _request(self, method: str, path: str, **kwargs: Any) -> requests.Response:
+        url = f"{self.base_url}/{path.lstrip('/')}"
         response = self.session.request(
             method,
-            f"{self.base_url}/{path.lstrip('/')}",
+            url,
             timeout=self.timeout_seconds,
             **kwargs,
         )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if status == 401:
+                raise PermissionError(
+                    "Orthanc rejected the username/password (HTTP 401 Basic auth). "
+                    "Type the Orthanc REST user from the server config; do not put "
+                    "credentials inside the input()/getpass() prompt text, and do not "
+                    "use the Hostinger or Tailscale account unless that is also the "
+                    "Orthanc RegisteredUsers login."
+                ) from exc
+            if status == 404:
+                raise FileNotFoundError(
+                    "Orthanc REST path was not found. Confirm the URL is the Orthanc "
+                    "API root (it should serve /system), not a website homepage."
+                ) from exc
+            if status is not None and status >= 500:
+                raise RuntimeError(
+                    f"Orthanc {status} from {url}{_orthanc_error_detail(exc.response)}"
+                ) from exc
+            raise
         return response
 
     def system_info(self) -> dict[str, str]:
@@ -110,17 +159,53 @@ class OrthancClient:
         """Find CT series while returning only an allow-list of series fields."""
         if limit <= 0:
             raise ValueError("limit must be positive")
-        dicom_query = {"Modality": "CT"}
-        dicom_query.update(query or {})
-        payload = {
-            "Level": "Series",
-            "Query": dicom_query,
-            "Expand": True,
-            "Limit": limit,
+        extra = {
+            key: value
+            for key, value in (query or {}).items()
+            if key and value and key in _SERIES_FIND_TAGS and key != "Modality"
         }
-        matches = self._request("POST", "/tools/find", json=payload).json()
+
+        attempts: list[dict[str, Any]] = []
+        if extra:
+            attempts.append(
+                {
+                    "Level": "Series",
+                    "Query": {"Modality": "CT", **extra},
+                    "Expand": True,
+                    "Limit": limit,
+                }
+            )
+        attempts.append(
+            {
+                "Level": "Series",
+                "Query": {"Modality": "CT"},
+                "Expand": True,
+                "Limit": limit,
+            }
+        )
+        attempts.append({"Level": "Series", "Query": {"Modality": "CT"}, "Expand": True})
+
+        last_error: Exception | None = None
+        for payload in attempts:
+            try:
+                matches = self._request("POST", "/tools/find", json=payload).json()
+            except RuntimeError as exc:
+                last_error = exc
+                continue
+            if not isinstance(matches, list):
+                raise RuntimeError("Orthanc /tools/find did not return a list")
+            return self._records_from_find(matches, limit)
+        if last_error:
+            raise last_error
+        return []
+
+    def _records_from_find(self, matches: list[Any], limit: int) -> list[SeriesRecord]:
         records: list[SeriesRecord] = []
         for item in matches:
+            if isinstance(item, str):
+                item = self._request("GET", f"/series/{item}").json()
+            if not isinstance(item, dict) or "ID" not in item:
+                continue
             tags = item.get("MainDicomTags", {})
             count = item.get("CountInstances")
             if count is None and isinstance(item.get("Instances"), list):
@@ -134,6 +219,8 @@ class OrthancClient:
                     instance_count=int(count) if count is not None else None,
                 )
             )
+            if len(records) >= limit:
+                break
         return records
 
     def download_series_archive(

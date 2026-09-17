@@ -12,6 +12,66 @@ def test_safe_case_id_normalizes_and_rejects_empty_values() -> None:
         safe_case_id("../")
 
 
+def test_find_ct_series_skips_patient_level_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spleen_segmenter.orthanc import OrthancClient
+
+    client = OrthancClient("https://orthanc.example.org", username="user", password="secret")
+    captured: list[dict] = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self):
+            return [
+                {
+                    "ID": "series-1",
+                    "MainDicomTags": {
+                        "Modality": "CT",
+                        "SeriesDescription": "ABD",
+                        "SeriesNumber": "3",
+                    },
+                    "CountInstances": 12,
+                }
+            ]
+
+    def fake_request(method, url, **kwargs):
+        captured.append(kwargs.get("json") or {})
+        return FakeResponse()
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+    records = client.find_ct_series({"SpeciesDescription": "CANINE"}, limit=10)
+
+    assert records[0].orthanc_series_id == "series-1"
+    assert captured[0]["Query"] == {"Modality": "CT"}
+
+
+def test_system_info_explains_http_401(monkeypatch: pytest.MonkeyPatch) -> None:
+    from spleen_segmenter.orthanc import OrthancClient
+
+    client = OrthancClient("https://orthanc.example.org", username="user", password="secret")
+
+    class FakeResponse:
+        status_code = 401
+        url = "https://orthanc.example.org/system"
+
+        def raise_for_status(self):
+            import requests
+
+            raise requests.HTTPError("401 Unauthorized", response=self)
+
+    monkeypatch.setattr(
+        client.session,
+        "request",
+        lambda *args, **kwargs: FakeResponse(),
+    )
+
+    with pytest.raises(PermissionError, match="HTTP 401"):
+        client.system_info()
+
+
 def test_safe_extract_zip_rejects_path_traversal(tmp_path: Path) -> None:
     archive_path = tmp_path / "unsafe.zip"
     with zipfile.ZipFile(archive_path, "w") as archive:

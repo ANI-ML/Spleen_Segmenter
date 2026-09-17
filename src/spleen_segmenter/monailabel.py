@@ -30,11 +30,19 @@ class MonaiLabelClient:
         self.session.mount("https://", adapter)
 
     def info(self) -> dict[str, Any]:
-        response = self.session.get(
-            f"{self.base_url}/info/",
-            timeout=min(self.timeout_seconds, 30),
-        )
-        response.raise_for_status()
+        try:
+            response = self.session.get(
+                f"{self.base_url}/info/",
+                timeout=min(self.timeout_seconds, 30),
+            )
+            response.raise_for_status()
+        except requests.exceptions.ConnectionError as exc:
+            raise ConnectionError(
+                f"MONAI Label is not reachable at {self.base_url}. "
+                "Start it with `docker compose up -d monailabel` "
+                "(or `--profile cpu up -d monailabel-cpu`) from the project root, "
+                "wait until http://127.0.0.1:8000/info/ responds, then rerun this cell."
+            ) from exc
         return response.json()
 
     def require_model(self, model: str = "segmentation_spleen") -> dict[str, Any]:
