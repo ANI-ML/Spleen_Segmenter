@@ -70,6 +70,22 @@ def test_summary_counts_failures_and_pools_iou(study) -> None:
     assert hd["n_infinite"] == 1 and np.isinf(hd["max"])
 
 
+def test_empty_reference_is_kept_out_of_overlap_summary(study, tmp_path: Path) -> None:
+    ct, ref, pred = study
+    _save(ct / "nospleen.nii.gz", np.full(SHAPE, 40, dtype=np.int16))
+    _save(ref / "nospleen.nii.gz", np.zeros(SHAPE, dtype=np.uint8))
+    _save(pred / "nospleen.nii.gz", _cube(2, 4).astype(np.float32))
+
+    scores = score_cases(ct, ref, pred, progress=False).set_index("case_id")
+    assert scores.loc["nospleen", "status"] == "reference_empty"
+    assert "false positive" in scores.loc["nospleen", "message"]
+
+    metric_table, model_table = summarize_scores(scores.reset_index(), n_boot=200)
+    model = dict(zip(model_table["measure"], model_table["value"], strict=True))
+    assert model["reference_empty"] == 1 and model["reference_empty_false_positive"] == 1
+    assert metric_table.set_index("metric").loc["jaccard", "n"] == 2
+
+
 def test_group_summary_counts_each_animal_once() -> None:
     scores = pd.DataFrame(
         {

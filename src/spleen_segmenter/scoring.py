@@ -47,7 +47,8 @@ def score_cases(
 
     ``status`` is ``scored``, ``not_run`` (no prediction file: inference was not run,
     which is a pipeline gap, not a model result), ``non_volumetric`` (scout/localizer),
-    or ``error`` (with ``message``).
+    ``reference_empty`` (no spleen in the radiologist mask; metrics are kept but the
+    case is left out of overlap summaries), or ``error`` (with ``message``).
     """
     pairing = pair_cases(ct_dir, reference_dir, prediction_dir)
     rows: list[dict[str, object]] = []
@@ -70,10 +71,17 @@ def score_cases(
                 allow_resample=allow_resample,
             )
             row = {**base, "status": "scored", **metrics.to_dict()}
-            if metrics.prediction_volume_ml == 0:
+            if metrics.reference_volume_ml == 0:
+                # No spleen in the reference: overlap is undefined (both empty would
+                # give IoU 1, a prediction would give IoU 0). Report it as detection.
+                row["status"] = "reference_empty"
+                row["message"] = (
+                    "radiologist mask is empty; MONAI "
+                    + ("also empty" if metrics.prediction_volume_ml == 0
+                       else f"predicted {metrics.prediction_volume_ml:.1f} ml (false positive)")
+                )
+            elif metrics.prediction_volume_ml == 0:
                 row["message"] = "MONAI prediction is empty"
-            elif metrics.reference_volume_ml == 0:
-                row["message"] = "radiologist mask is empty"
             rows.append(row)
         except Exception as exc:  # keep going; the failure is reported, not hidden
             rows.append({**base, "status": "error", "message": str(exc)})
@@ -173,11 +181,8 @@ def summarize_scores(
             c for c in (*metrics, "intersection_ml", "union_ml",
                         "reference_volume_ml", "prediction_volume_ml") if c in scored
         ]
-        scored = (
-            scored.replace([np.inf, -np.inf], np.nan)
-            .groupby(group_col, as_index=False)[numeric_cols]
-            .mean()
-        )
+        # inf (empty prediction) propagates to the animal's mean: worst case, kept.
+        scored = scored.groupby(group_col, as_index=False)[numeric_cols].mean()
         unit = group_col
 
     metric_rows = [
@@ -190,12 +195,19 @@ def summarize_scores(
     status_counts = (
         scores["status"].value_counts().to_dict() if "status" in scores else {}
     )
+    false_positives = 0
+    if {"status", "prediction_volume_ml"} <= set(scores):
+        no_spleen = scores[scores["status"] == "reference_empty"]
+        volumes = pd.to_numeric(no_spleen["prediction_volume_ml"], errors="coerce")
+        false_positives = int((volumes > 0).sum())
     model: dict[str, object] = {
         "cases_with_reference": int(len(scores)),
         "scored": int(status_counts.get("scored", 0)),
         "errors": int(status_counts.get("error", 0)),
         "not_run": int(status_counts.get("not_run", 0)),
         "non_volumetric": int(status_counts.get("non_volumetric", 0)),
+        "reference_empty": int(status_counts.get("reference_empty", 0)),
+        "reference_empty_false_positive": false_positives,
         "summary_unit": unit,
         "summary_n": int(len(scored)),
     }
