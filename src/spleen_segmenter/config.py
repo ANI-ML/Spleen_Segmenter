@@ -94,6 +94,29 @@ class Settings:
             report_dir=_path(os.getenv("REPORT_DIR", "reports"), root_path),
         )
 
+    @classmethod
+    def local_only(cls, root: str | Path = ".") -> Settings:
+        """Settings for offline work (mask ingest, scoring, overlays) with no Orthanc
+        login. Paths still honour the same environment variables as `from_env`."""
+        root_path = Path(root).expanduser().resolve()
+        load_dotenv(root_path / ".env", override=False)
+        return cls(
+            root=root_path,
+            orthanc_url="",
+            orthanc_username="",
+            orthanc_password="",
+            orthanc_verify_tls=True,
+            orthanc_timeout_seconds=120,
+            monai_label_url=os.getenv("MONAI_LABEL_URL", "http://127.0.0.1:8000").rstrip("/"),
+            monai_label_timeout_seconds=1800,
+            ct_nifti_dir=_path(os.getenv("CT_NIFTI_DIR", "data/ct"), root_path),
+            radiologist_mask_dir=_path(
+                os.getenv("RADIOLOGIST_MASK_DIR", "data/radiologist_masks"), root_path
+            ),
+            prediction_dir=_path(os.getenv("PREDICTION_DIR", "data/predictions"), root_path),
+            report_dir=_path(os.getenv("REPORT_DIR", "reports"), root_path),
+        )
+
     def ensure_local_directories(self) -> None:
         for path in (
             self.ct_nifti_dir,

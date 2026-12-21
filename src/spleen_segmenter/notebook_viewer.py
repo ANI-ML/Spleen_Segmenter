@@ -60,6 +60,23 @@ def _slice_indices(mask: np.ndarray, plane: str, max_slices: int) -> np.ndarray:
     return np.unique(np.linspace(start, stop, num=max(1, count), dtype=int))
 
 
+def _blend_masks(
+    rgb: np.ndarray,
+    ref_slice: np.ndarray | None,
+    pred_slice: np.ndarray | None,
+    opacity: float,
+) -> None:
+    """Exclusive colours: green radiologist only, red MONAI only, yellow both."""
+    ref = np.zeros(rgb.shape[:2], bool) if ref_slice is None else ref_slice
+    pred = np.zeros(rgb.shape[:2], bool) if pred_slice is None else pred_slice
+    for region, colour in (
+        (ref & ~pred, (0, 255, 0)),
+        (pred & ~ref, (255, 0, 0)),
+        (ref & pred, (255, 255, 0)),
+    ):
+        rgb[region] = (1.0 - opacity) * rgb[region] + opacity * np.array(colour)
+
+
 def _overlay_jpeg(
     ct: np.ndarray,
     pred: np.ndarray,
@@ -73,14 +90,7 @@ def _overlay_jpeg(
     rgb = np.stack([gray, gray, gray], axis=-1).astype(np.float32)
     pred_slice = _slice_2d(pred, plane, index)
     ref_slice = None if ref is None else _slice_2d(ref, plane, index)
-    opacity = 0.45
-    if ref_slice is not None and np.any(ref_slice):
-        rgb[ref_slice] = (1.0 - opacity) * rgb[ref_slice] + opacity * np.array([0, 255, 0])
-    if np.any(pred_slice):
-        rgb[pred_slice] = (1.0 - opacity) * rgb[pred_slice] + opacity * np.array([255, 0, 0])
-    if ref_slice is not None:
-        overlap = pred_slice & ref_slice
-        rgb[overlap] = (1.0 - opacity) * rgb[overlap] + opacity * np.array([255, 255, 0])
+    _blend_masks(rgb, ref_slice, pred_slice, 0.45)
     image = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), mode="RGB")
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", quality=quality)
@@ -103,6 +113,12 @@ def _load_downsampled(
         ref_arr = np.asanyarray(nib.load(str(ref_path)).dataobj) > 0
         if ref_arr.shape == ct.shape:
             ref = ref_arr
+        else:
+            print(
+                f"warning: {ref_path.name} shape {ref_arr.shape} != CT {ct.shape}; "
+                "radiologist mask not shown",
+                flush=True,
+            )
     sx, sy = _stride_xy(tuple(int(v) for v in ct.shape), max_xy)
     ct_ds = np.ascontiguousarray(ct[::sx, ::sy, :])
     pred_ds = np.ascontiguousarray(pred[::sx, ::sy, :])
@@ -159,7 +175,7 @@ def overlay_viewer_figure(
             refs.get(case_id),
             max_xy,
         )
-        indices = _slice_indices(pred, plane, max_slices)
+        indices = _slice_indices(pred if ref is None else pred | ref, plane, max_slices)
         uris = [
             _overlay_jpeg(ct, pred, ref, plane, int(idx), quality=jpeg_quality) for idx in indices
         ]
@@ -226,7 +242,7 @@ def overlay_viewer_figure(
             {
                 "text": (
                     "Select a CT, then drag the slice slider. "
-                    "Red = MONAI spleen. Green = radiologist (if present)."
+                    "Red = MONAI only. Green = radiologist only. Yellow = both."
                 ),
                 "x": 0.0,
                 "y": 1.24,

@@ -48,6 +48,8 @@ class Metrics:
     prediction_volume_ml: float
     volume_bias_percent: float
     prediction_resampled: bool
+    intersection_ml: float = 0.0
+    union_ml: float = 0.0
 
     def to_dict(self) -> dict[str, str | float | bool]:
         return asdict(self)
@@ -147,11 +149,30 @@ def validate_binary_mask(
     return data.astype(bool, copy=False)
 
 
+def _crop_to_union(first: np.ndarray, second: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Crop both masks to their union's bounding box, padded by one voxel.
+
+    Surface distances are unchanged (both surfaces lie inside the box), but the
+    distance transform no longer runs over the whole CT volume.
+    """
+    union = first | second
+    if not union.any():
+        return first, second
+    box = []
+    for axis in range(union.ndim):
+        other = tuple(i for i in range(union.ndim) if i != axis)
+        occupied = np.flatnonzero(np.any(union, axis=other))
+        box.append(slice(int(occupied[0]), int(occupied[-1]) + 1))
+    region = tuple(box)
+    return np.pad(first[region], 1), np.pad(second[region], 1)
+
+
 def _surface_distances(
     source: np.ndarray,
     target: np.ndarray,
     spacing_mm: tuple[float, float, float],
 ) -> np.ndarray:
+    """Distances (mm) from each surface voxel of ``source`` to the surface of ``target``."""
     source_surface = source ^ ndimage.binary_erosion(source)
     target_surface = target ^ ndimage.binary_erosion(target)
     distance_to_target = ndimage.distance_transform_edt(
@@ -198,14 +219,16 @@ def binary_metrics(
         hausdorff95 = float("inf")
         assd = float("inf")
     else:
-        distances = np.concatenate(
-            (
-                _surface_distances(reference, prediction, spacing),
-                _surface_distances(prediction, reference, spacing),
-            )
+        # HD95 follows MONAI `compute_hausdorff_distance(percentile=95)` and DeepMind
+        # `surface_distance`: the larger of the two directed 95th percentiles.
+        # ASSD is the mean over both directed distance sets.
+        ref_crop, pred_crop = _crop_to_union(reference, prediction)
+        ref_to_pred = _surface_distances(ref_crop, pred_crop, spacing)
+        pred_to_ref = _surface_distances(pred_crop, ref_crop, spacing)
+        hausdorff95 = float(
+            max(np.percentile(ref_to_pred, 95), np.percentile(pred_to_ref, 95))
         )
-        hausdorff95 = float(np.percentile(distances, 95))
-        assd = float(np.mean(distances))
+        assd = float(np.mean(np.concatenate((ref_to_pred, pred_to_ref))))
 
     voxel_volume_ml = float(np.prod(spacing)) / 1000.0
     reference_volume = reference_count * voxel_volume_ml
@@ -227,6 +250,8 @@ def binary_metrics(
         prediction_volume_ml=prediction_volume,
         volume_bias_percent=volume_bias,
         prediction_resampled=prediction_resampled,
+        intersection_ml=true_positive * voxel_volume_ml,
+        union_ml=union_count * voxel_volume_ml,
     )
 
 

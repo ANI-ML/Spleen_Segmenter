@@ -71,6 +71,7 @@ def _load_case(case_id: str) -> dict[str, object]:
         ref_img = nib.load(str(refs[case_id]))
         ref = np.asanyarray(ref_img.dataobj) > 0
         if ref.shape != ct.shape:
+            print(f"warning: {case_id} radiologist mask shape {ref.shape} != CT {ct.shape}")
             ref = None
     spacing = tuple(float(v) for v in ct_img.header.get_zooms()[:3])
     return {
@@ -118,13 +119,14 @@ def _compose_png(
     gray = _window_uint8(ct_slice, center, width)
     rgb = np.stack([gray, gray, gray], axis=-1).astype(np.float32)
     opacity = float(np.clip(opacity, 0, 1))
-    if show_ref and ref_slice is not None and np.any(ref_slice):
-        rgb[ref_slice] = (1.0 - opacity) * rgb[ref_slice] + opacity * np.array([0, 255, 0])
-    if show_pred and pred_slice is not None and np.any(pred_slice):
-        rgb[pred_slice] = (1.0 - opacity) * rgb[pred_slice] + opacity * np.array([255, 0, 0])
-    if show_ref and show_pred and ref_slice is not None and pred_slice is not None:
-        overlap = ref_slice & pred_slice
-        rgb[overlap] = (1.0 - opacity) * rgb[overlap] + opacity * np.array([255, 255, 0])
+    ref = ref_slice if show_ref and ref_slice is not None else np.zeros(gray.shape, bool)
+    pred = pred_slice if show_pred and pred_slice is not None else np.zeros(gray.shape, bool)
+    for region, colour in (
+        (ref & ~pred, (0, 255, 0)),
+        (pred & ~ref, (255, 0, 0)),
+        (ref & pred, (255, 255, 0)),
+    ):
+        rgb[region] = (1.0 - opacity) * rgb[region] + opacity * np.array(colour)
     image = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), mode="RGB")
     buffer = io.BytesIO()
     image.save(buffer, format="JPEG", quality=85)
@@ -305,6 +307,8 @@ class OverlayHandler(BaseHTTPRequestHandler):
                 payload = _load_case(query["case"])
                 shape = payload["shape"]
                 pred = payload["pred"]
+                if payload["ref"] is not None:
+                    pred = pred | payload["ref"]
                 if pred.any():
                     best = {
                         "sagittal": int(np.argmax(pred.sum(axis=(1, 2)))),
