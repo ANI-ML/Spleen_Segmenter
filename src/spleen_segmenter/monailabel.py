@@ -10,6 +10,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from spleen_segmenter.images import is_volumetric, list_nifti_cases
+
 
 class MonaiLabelClient:
     def __init__(self, base_url: str, *, timeout_seconds: int = 1800) -> None:
@@ -97,3 +99,31 @@ class MonaiLabelClient:
             partial.unlink(missing_ok=True)
             raise
         return output
+
+
+def infer_all(
+    client: MonaiLabelClient,
+    ct_dir: str | Path,
+    output_dir: str | Path,
+    *,
+    model: str = "segmentation_spleen",
+) -> list[dict[str, str]]:
+    """Run the model on every CT volume that does not have a MONAI mask yet."""
+    client.require_model(model)
+    cts = list_nifti_cases(ct_dir)
+    results = []
+    for number, (case_id, ct_path) in enumerate(cts.items(), start=1):
+        print(f"[{number}/{len(cts)}] segmenting {case_id}", flush=True)
+        output = Path(output_dir) / f"{case_id}.nii.gz"
+        status, message = "created", ""
+        try:
+            if output.exists():
+                status = "already done"
+            elif not is_volumetric(ct_path):
+                status = "skipped: scout"
+            else:
+                client.infer(ct_path, output, model=model)
+        except Exception as exc:  # one bad case must not stop the others
+            status, message = "failed", str(exc)
+        results.append({"case_id": case_id, "status": status, "message": message})
+    return results

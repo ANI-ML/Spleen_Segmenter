@@ -1,74 +1,52 @@
-from pathlib import Path
-
-import nibabel as nib
 import numpy as np
 import pytest
+from conftest import AFFINE, SHAPE, cube
 
-from spleen_segmenter.evaluation import (
-    binary_metrics,
-    evaluate_case,
-    geometry_matches,
-    pair_cases,
-)
+from spleen_segmenter.evaluation import binary_metrics, evaluate_case
 
 
-def _save(path: Path, data: np.ndarray, affine: np.ndarray | None = None) -> None:
-    image_affine = np.eye(4) if affine is None else affine
-    nib.save(nib.Nifti1Image(data.astype(np.uint8), image_affine), path)
+def _mask(start: int, stop: int) -> np.ndarray:
+    return cube(start, stop).astype(bool)
 
 
-def test_pair_cases_matches_nii_and_nii_gz_by_stem(tmp_path: Path) -> None:
-    ct_dir = tmp_path / "ct"
-    reference_dir = tmp_path / "reference"
-    ct_dir.mkdir()
-    reference_dir.mkdir()
-    _save(ct_dir / "case-a.nii.gz", np.zeros((2, 2, 2)))
-    _save(ct_dir / "missing.nii", np.zeros((2, 2, 2)))
-    _save(reference_dir / "case-a.nii", np.zeros((2, 2, 2)))
-    _save(reference_dir / "orphan.nii.gz", np.zeros((2, 2, 2)))
-
-    result = pair_cases(ct_dir, reference_dir)
-
-    assert [case.case_id for case in result.cases] == ["case-a"]
-    assert result.missing_references == ("missing",)
-    assert result.orphan_references == ("orphan",)
+def test_identical_masks_are_perfect() -> None:
+    metrics = binary_metrics(_mask(2, 6), _mask(2, 6), (1.0, 1.0, 2.0))
+    assert (metrics.iou, metrics.dice, metrics.hd95_mm, metrics.assd_mm) == (1, 1, 0, 0)
+    assert metrics.radiologist_ml == pytest.approx(0.128)
 
 
-def test_binary_metrics_identical_masks() -> None:
-    mask = np.zeros((8, 8, 8), dtype=bool)
-    mask[2:6, 2:6, 2:6] = True
-
-    metrics = binary_metrics(mask, mask, (1.0, 1.0, 2.0), case_id="same")
-
-    assert metrics.dice == pytest.approx(1.0)
-    assert metrics.jaccard == pytest.approx(1.0)
-    assert metrics.hausdorff95_mm == pytest.approx(0.0)
-    assert metrics.assd_mm == pytest.approx(0.0)
-    assert metrics.reference_volume_ml == pytest.approx(0.128)
-    assert metrics.volume_bias_percent == pytest.approx(0.0)
+def test_overlap_and_volume_match_hand_calculation() -> None:
+    metrics = binary_metrics(_mask(4, 10), _mask(5, 10), (1.0, 1.0, 1.0))
+    assert metrics.iou == pytest.approx(125 / 216)
+    assert metrics.dice == pytest.approx(250 / 341)
+    assert metrics.precision == 1 and metrics.recall == pytest.approx(125 / 216)
+    assert metrics.volume_error_percent == pytest.approx(100 * (125 - 216) / 216)
 
 
-def test_geometry_mismatch_is_explicit_and_resampling_is_opt_in(tmp_path: Path) -> None:
-    reference_path = tmp_path / "reference.nii.gz"
-    prediction_path = tmp_path / "prediction.nii.gz"
-    mask = np.zeros((6, 6, 6), dtype=np.uint8)
-    mask[2:4, 2:4, 2:4] = 1
-    _save(reference_path, mask)
-    translated = np.eye(4)
-    translated[0, 3] = 1
-    _save(prediction_path, mask, translated)
+def test_surface_distance_uses_voxel_spacing() -> None:
+    radiologist, monai = np.zeros(SHAPE, bool), np.zeros(SHAPE, bool)
+    radiologist[5, 5, 5] = monai[5, 5, 9] = True
+    assert binary_metrics(radiologist, monai, (1.0, 1.0, 1.5)).hd95_mm == pytest.approx(6.0)
 
-    reference_image = nib.load(reference_path)
-    prediction_image = nib.load(prediction_path)
-    assert not geometry_matches(reference_image, prediction_image)
 
+def test_hd95_takes_the_worse_direction() -> None:
+    radiologist, monai = _mask(5, 12), _mask(5, 12)
+    # About 7% of MONAI's surface, but under 5% of both surfaces pooled together.
+    monai[15:17, 15:17, 15:19] = True
+    assert binary_metrics(radiologist, monai, (1.0, 1.0, 1.0)).hd95_mm > 4
+
+
+def test_empty_masks_give_zero_overlap_or_undefined_values() -> None:
+    empty = np.zeros(SHAPE, bool)
+    missed = binary_metrics(_mask(4, 8), empty, (1.0, 1.0, 1.0))
+    assert missed.iou == missed.dice == 0 and np.isnan(missed.hd95_mm)
+    assert np.isnan(binary_metrics(empty, empty, (1.0, 1.0, 1.0)).iou)
+
+
+def test_masks_on_different_grids_are_refused(tmp_path, save) -> None:
+    moved = AFFINE.copy()
+    moved[0, 3] += 1
+    first = save(tmp_path / "radiologist.nii.gz", cube(2, 4))
+    second = save(tmp_path / "monai.nii.gz", cube(2, 4), moved)
     with pytest.raises(ValueError, match="Geometry mismatch"):
-        evaluate_case("shifted", reference_path, prediction_path)
-
-    metrics, _, _ = evaluate_case(
-        "shifted",
-        reference_path,
-        prediction_path,
-        allow_resample=True,
-    )
-    assert metrics.prediction_resampled is True
+        evaluate_case(first, second)

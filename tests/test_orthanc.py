@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from spleen_segmenter.orthanc import safe_case_id, safe_extract_zip
+from spleen_segmenter.orthanc import safe_case_id, safe_extract_zip, update_case_groups
 
 
 def test_safe_case_id_normalizes_and_rejects_empty_values() -> None:
@@ -81,3 +81,14 @@ def test_safe_extract_zip_rejects_path_traversal(tmp_path: Path) -> None:
         safe_extract_zip(archive_path, tmp_path / "output")
 
     assert not (tmp_path / "outside.dcm").exists()
+
+
+def test_case_groups_keep_existing_entries(tmp_path: Path) -> None:
+    groups = tmp_path / "case_groups.csv"
+    update_case_groups({"case-a": "animal-1"}, groups)
+    update_case_groups({"case-a": "animal-9", "case-b": "animal-1"}, groups)
+    assert groups.read_text().split() == [
+        "case_id,animal_id",
+        "case-a,animal-1",
+        "case-b,animal-1",
+    ]

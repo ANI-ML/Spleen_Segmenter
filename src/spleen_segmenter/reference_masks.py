@@ -1,13 +1,14 @@
-"""Ingest radiologist NIfTI masks from an external folder into the benchmark layout.
+"""Bring the radiologists' NIfTI masks into the study.
 
-Radiologists export masks from their own tools (3D Slicer, ITK-SNAP, OHIF, ...), so
-files arrive with their own names, label values, and sometimes axis orders. This module
-matches each file to an imported CT, picks the spleen label, checks that it lies on the
-CT voxel grid, and writes a clean ``uint8`` 0/1 mask with the CT affine to
-``data/radiologist_masks/<case_id>.nii.gz`` so `evaluation.pair_cases` finds it.
+Exported masks arrive with their own file names, label values, and axis orders. For each
+one this module:
 
-Nothing is silently resampled: axis flips/permutations of the same grid are applied
-losslessly; anything else needs ``allow_resample=True`` and is recorded per case.
+1. finds the CT it belongs to (by file name, folder name, or a mapping CSV),
+2. picks out the spleen label,
+3. checks that it lies on that CT's voxel grid, and
+4. writes a clean 0/1 mask to ``data/radiologist_masks/<case_id>.nii.gz``.
+
+Anything doubtful is reported and left out, never guessed.
 """
 
 from __future__ import annotations
@@ -15,8 +16,8 @@ from __future__ import annotations
 import csv
 import hashlib
 import re
-from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass, fields
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 
 import nibabel as nib
@@ -24,238 +25,187 @@ import numpy as np
 from nibabel.orientations import io_orientation, ornt_transform
 from nibabel.processing import resample_from_to
 
-from spleen_segmenter.evaluation import geometry_matches, list_nifti_cases, nifti_stem
+from spleen_segmenter.images import list_nifti_cases, nifti_stem, same_grid
 
-# Suffixes that mask-export tools and people commonly append to the CT name.
-_SUFFIX_RE = re.compile(
+# Endings that export tools and people add to the CT name, e.g. "<case_id>_seg".
+_EXPORT_SUFFIX = re.compile(
     r"([._-](seg|segmentation|mask|label|labels|labelmap|spleen|gt|ref|reference|manual))+$",
     re.IGNORECASE,
 )
-# Affine tolerance (mm) for "same grid": export tools round-trip affines via float32.
-GRID_TOLERANCE_MM = 1e-3
 
 
 @dataclass(frozen=True, slots=True)
 class IngestRow:
+    """What happened to one radiologist file."""
+
     case_id: str
     source: str
-    status: str  # written | exists | error | unmatched
+    status: str  # written | unchanged | error | unmatched
     action: str = ""  # copied | reoriented | resampled
-    labels_found: str = ""
-    label_used: str = ""
-    voxels: int = 0
+    label: str = ""
     volume_ml: float = 0.0
     sha256: str = ""
     message: str = ""
 
-    def to_dict(self) -> dict[str, object]:
-        return asdict(self)
-
-
-def _candidate_ids(path: Path, source_dir: Path) -> list[str]:
-    """Names a mask file might be keyed by: its stem, stem minus export suffixes,
-    and its parent folder (for ``<case_id>/Segmentation.nii.gz`` layouts)."""
-    stem = nifti_stem(path)
-    names = [stem, _SUFFIX_RE.sub("", stem)]
-    if path.parent != source_dir:
-        names.append(path.parent.name)
-    return list(dict.fromkeys(name for name in names if name))
-
-
-def _index_sources(source_dir: Path, recursive: bool) -> list[Path]:
-    pattern = "**/*" if recursive else "*"
-    return sorted(
-        path
-        for path in source_dir.glob(pattern)
-        if path.is_file()
-        and path.name.endswith((".nii", ".nii.gz"))
-        and not path.name.startswith(".")
-    )
-
 
 def read_mapping_csv(path: str | Path) -> dict[str, tuple[str, int | None]]:
-    """Read ``mask_file,case_id[,label]`` rows; ``mask_file`` is relative to the source
-    folder. Returns ``{mask_file: (case_id, label)}``."""
-    mapping: dict[str, tuple[str, int | None]] = {}
+    """Read ``mask_file,case_id[,label]`` into ``{mask_file: (case_id, label)}``."""
     with Path(path).open(newline="", encoding="utf-8-sig") as stream:
         reader = csv.DictReader(stream)
-        required = {"mask_file", "case_id"}
-        if not reader.fieldnames or not required <= set(reader.fieldnames):
-            raise ValueError(f"{path} must have columns mask_file,case_id[,label]")
+        if not {"mask_file", "case_id"} <= set(reader.fieldnames or ()):
+            raise ValueError(f"{path} must have the columns mask_file,case_id[,label]")
+        mapping = {}
         for row in reader:
-            mask_file = Path(row["mask_file"].strip()).as_posix()
             label = (row.get("label") or "").strip()
-            mapping[mask_file] = (row["case_id"].strip(), int(label) if label else None)
-    return mapping
+            name = row["mask_file"].strip().replace("\\", "/")
+            mapping[name] = (row["case_id"].strip(), int(label) if label else None)
+        return mapping
 
 
-def match_sources(
-    source_dir: str | Path,
-    case_ids: Iterable[str],
-    *,
-    mapping: Mapping[str, tuple[str, int | None]] | None = None,
-    recursive: bool = True,
-) -> tuple[dict[str, list[tuple[Path, int | None]]], list[Path]]:
-    """Match mask files to CT case IDs. Returns ``(matches, unmatched_files)`` where
-    ``matches[case_id]`` lists every candidate file (more than one = ambiguous).
+def _match_by_name(path: Path, source_dir: Path, case_ids: set[str]) -> str | None:
+    """Try the file name, then the name without an export suffix, then the folder name."""
+    stem = nifti_stem(path)
+    candidates = [stem, _EXPORT_SUFFIX.sub("", stem)]
+    if path.parent != source_dir:
+        candidates.append(path.parent.name)
+    return next((name for name in candidates if name in case_ids), None)
 
-    With a mapping, only the files it lists are matched; without one, a file matches
-    by stem, by stem minus a common export suffix (``_seg``, ``-label``...), or by its
-    parent folder name.
+
+def select_label(data: np.ndarray, label: int | None) -> tuple[np.ndarray, str]:
+    """Return the spleen as a boolean mask, and the label value that was used.
+
+    Without ``label`` the file may hold only one non-zero value (0/1, 0/255, ...), so
+    organs are never merged by accident. An all-zero file means "no spleen drawn".
     """
-    source = Path(source_dir)
-    if not source.is_dir():
-        raise FileNotFoundError(f"Radiologist mask folder not found: {source}")
-    known = set(case_ids)
-    matches: dict[str, list[tuple[Path, int | None]]] = {}
-    unmatched: list[Path] = []
-    for path in _index_sources(source, recursive):
-        if mapping:
-            entry = mapping.get(path.relative_to(source).as_posix())
-            if entry is None or entry[0] not in known:
-                unmatched.append(path)
-            else:
-                matches.setdefault(entry[0], []).append((path, entry[1]))
-            continue
-        hits = [name for name in _candidate_ids(path, source) if name in known]
-        if hits:
-            matches.setdefault(hits[0], []).append((path, None))
-        else:
-            unmatched.append(path)
-    return matches, unmatched
-
-
-def select_label(data: np.ndarray, label: int | None) -> tuple[np.ndarray, list[int]]:
-    """Return a boolean spleen mask and the non-zero labels present.
-
-    With ``label=None`` the file must hold exactly one non-zero value (0/1, 0/255...).
-    Multi-label files need an explicit label so organs are never merged by accident.
-    """
-    if not np.isfinite(data).all():
-        raise ValueError("mask contains NaN or infinite values")
-    values = np.unique(data)
-    if not np.allclose(values, np.round(values)):
-        raise ValueError("mask has fractional values; export a label map, not probabilities")
-    nonzero = [int(round(float(v))) for v in values if round(float(v)) != 0]
-    if label is not None:
-        if label not in nonzero:
-            raise ValueError(f"label {label} not present; labels found {nonzero}")
-        return np.round(data) == label, nonzero
-    if len(nonzero) > 1:
-        raise ValueError(
-            f"multi-label mask {nonzero}; set the spleen label (MASK_LABEL or a "
-            "label column in the mapping CSV)"
-        )
-    return data != 0, nonzero
-
-
-def _as_3d(image: nib.spatialimages.SpatialImage) -> nib.spatialimages.SpatialImage:
-    shape = image.shape
-    if len(shape) == 4 and shape[3] == 1:
-        return image.slicer[..., 0]
-    if len(shape) != 3:
-        raise ValueError(f"mask must be 3D, got shape {shape}")
-    return image
+    if data.dtype.kind == "f":
+        whole = np.nan_to_num(data, nan=0.5, posinf=0.5, neginf=0.5).astype(np.int32)
+        if not np.array_equal(whole, data):
+            raise ValueError("mask has fractional or NaN values; export a label map instead")
+        data = whole
+    marked = data[data != 0]
+    present = np.unique(marked).tolist()
+    if not present:
+        return np.zeros(data.shape, dtype=bool), ""
+    if label is None:
+        if len(present) > 1:
+            raise ValueError(f"several labels {present}; say which one is the spleen")
+        label = present[0]
+    if label not in present:
+        raise ValueError(f"label {label} is not in this file; it holds {present}")
+    return data == label, str(label)
 
 
 def align_to_ct(
-    mask_image: nib.spatialimages.SpatialImage,
-    ct_image: nib.spatialimages.SpatialImage,
-    *,
-    allow_resample: bool = False,
-) -> tuple[nib.spatialimages.SpatialImage, str]:
-    """Put a mask on the CT grid. Returns ``(image, action)``."""
-    if geometry_matches(mask_image, ct_image, affine_tolerance=GRID_TOLERANCE_MM):
-        return mask_image, "copied"
-    transform = ornt_transform(io_orientation(mask_image.affine), io_orientation(ct_image.affine))
-    reoriented = mask_image.as_reoriented(transform)
-    if geometry_matches(reoriented, ct_image, affine_tolerance=GRID_TOLERANCE_MM):
+    mask: nib.Nifti1Image, ct: nib.Nifti1Image, *, allow_resample: bool
+) -> tuple[nib.Nifti1Image, str]:
+    """Put a mask on the CT voxel grid and say how: copied, reoriented, or resampled."""
+    if same_grid(mask, ct):
+        return mask, "copied"
+    # The same voxels stored in another axis order can be rearranged without loss.
+    reoriented = mask.as_reoriented(
+        ornt_transform(io_orientation(mask.affine), io_orientation(ct.affine))
+    )
+    if same_grid(reoriented, ct):
         return reoriented, "reoriented"
     if not allow_resample:
         raise ValueError(
-            f"geometry mismatch: mask {mask_image.shape} vs CT {ct_image.shape} "
-            "(different grid, not just an axis flip). Check the mask was drawn on this "
-            "CT series; set allow_resample=True only after visual review"
+            f"geometry mismatch: mask grid {mask.shape} is not the CT grid {ct.shape}. "
+            "Was it drawn on this CT series? Allow resampling only after checking by eye"
         )
-    resampled = resample_from_to(mask_image, (ct_image.shape, ct_image.affine), order=0)
-    return resampled, "resampled"
+    return resample_from_to(mask, (ct.shape, ct.affine), order=0), "resampled"
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _volume_ml(mask: np.ndarray, affine: np.ndarray) -> float:
+    return np.count_nonzero(mask) * float(np.prod(nib.affines.voxel_sizes(affine))) / 1000
 
 
-def write_mask_like(
-    mask: np.ndarray,
-    ct_image: nib.spatialimages.SpatialImage,
-    output: Path,
-) -> None:
-    """Write a uint8 0/1 mask with the CT affine and no free-text header fields."""
-    image = nib.Nifti1Image(mask.astype(np.uint8), ct_image.affine)
-    image.set_qform(ct_image.affine, code=1)
-    image.set_sform(ct_image.affine, code=1)
-    image.header.set_xyzt_units("mm")
+def _write_mask(mask: np.ndarray, affine: np.ndarray, output: Path) -> None:
+    """Write through a temporary file, so an interrupted run leaves no broken mask."""
     output.parent.mkdir(parents=True, exist_ok=True)
     partial = output.with_name(f".partial-{output.name}")
     try:
-        nib.save(image, str(partial))
+        nib.save(nib.Nifti1Image(mask.astype(np.uint8), affine), partial)
         partial.replace(output)
     finally:
         partial.unlink(missing_ok=True)
 
 
-def ingest_one(
-    case_id: str,
-    source_path: Path,
+def _ingest_one(
+    row: IngestRow,
+    source: Path,
     ct_path: Path,
-    output_dir: Path,
-    *,
-    label: int | None = None,
-    allow_resample: bool = False,
-    overwrite: bool = False,
-    source_root: Path | None = None,
+    output: Path,
+    label: int | None,
+    previous: IngestRow | None,
+    allow_resample: bool,
+    overwrite: bool,
 ) -> IngestRow:
-    shown = source_path.relative_to(source_root).as_posix() if source_root else source_path.name
-    output = output_dir / f"{case_id}.nii.gz"
+    row = replace(row, sha256=hashlib.sha256(source.read_bytes()).hexdigest())
     if output.exists() and not overwrite:
-        return IngestRow(case_id, shown, "exists", message=f"kept existing {output.name}")
-    try:
-        ct_image = nib.load(str(ct_path))
-        mask_image = _as_3d(nib.load(str(source_path)))
-        # Select the label before any resampling so neighbouring labels never blend.
-        binary, labels = select_label(np.asanyarray(mask_image.dataobj), label)
-        binary_image = nib.Nifti1Image(binary.astype(np.uint8), mask_image.affine)
-        aligned, action = align_to_ct(binary_image, ct_image, allow_resample=allow_resample)
-        mask = np.asanyarray(aligned.dataobj) > 0
-        voxel_ml = float(np.prod(ct_image.header.get_zooms()[:3])) / 1000.0
-        message = ""
-        if not mask.any():
-            message = "mask is empty after label selection"
-        elif action == "resampled":
-            before_ml = float(binary.sum()) * float(np.prod(mask_image.header.get_zooms()[:3]))
-            before_ml /= 1000.0
-            after_ml = float(mask.sum()) * voxel_ml
-            change = 100.0 * (after_ml - before_ml) / before_ml
-            message = f"resampled to CT grid; volume change {change:+.1f}%"
-        write_mask_like(mask, ct_image, output)
-        return IngestRow(
-            case_id=case_id,
-            source=shown,
-            status="written",
-            action=action,
-            labels_found=",".join(map(str, labels)),
-            label_used="any non-zero" if label is None else str(label),
-            voxels=int(mask.sum()),
-            volume_ml=round(float(mask.sum()) * voxel_ml, 3),
-            sha256=_sha256(source_path),
-            message=message,
+        if previous is not None and previous.sha256 == row.sha256:
+            return replace(previous, source=row.source, status="unchanged")
+        return replace(
+            row,
+            status="error",
+            message=f"{output.name} already exists and came from a different file; "
+            "set overwrite=True to replace it",
         )
-    except Exception as exc:  # reported per case; one bad file must not stop the batch
-        return IngestRow(case_id, shown, "error", message=str(exc))
+    ct = nib.load(ct_path)
+    image = nib.load(source)
+    if image.ndim == 4 and image.shape[3] == 1:
+        image = image.slicer[..., 0]
+    if image.ndim != 3:
+        raise ValueError(f"mask must be 3D, got shape {image.shape}")
+
+    # Pick the label before any resampling, so neighbouring labels cannot blend.
+    spleen, used_label = select_label(np.asanyarray(image.dataobj), label)
+    spleen_image = nib.Nifti1Image(spleen.astype(np.uint8), image.affine)
+    aligned, action = align_to_ct(spleen_image, ct, allow_resample=allow_resample)
+    mask = np.asanyarray(aligned.dataobj) > 0
+
+    before_ml, after_ml = _volume_ml(spleen, image.affine), _volume_ml(mask, ct.affine)
+    message = ""
+    if not before_ml:
+        message = "mask is empty: confirm the radiologist saw no spleen"
+    elif not after_ml:
+        raise ValueError("the mask lies completely outside this CT")
+    elif action == "resampled":
+        message = f"volume changed {100 * (after_ml / before_ml - 1):+.1f}% on resampling"
+    _write_mask(mask, ct.affine, output)
+    return replace(
+        row,
+        status="written",
+        action=action,
+        label=used_label,
+        volume_ml=round(after_ml, 3),
+        message=message,
+    )
+
+
+def _read_log(path: Path | None) -> dict[str, IngestRow]:
+    if path is None or not path.is_file():
+        return {}
+    with path.open(newline="", encoding="utf-8") as stream:
+        return {
+            row["case_id"]: IngestRow(**{**row, "volume_ml": float(row["volume_ml"])})
+            for row in csv.DictReader(stream)
+        }
+
+
+def _write_log(log: dict[str, IngestRow], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, [field.name for field in fields(IngestRow)])
+        writer.writeheader()
+        writer.writerows(asdict(log[case_id]) for case_id in sorted(log))
+
+
+def _same_grid_hint(path: Path, cts: dict[str, Path]) -> str:
+    """Name the CTs that share an unmatched mask's grid, as a hint for the mapping CSV."""
+    mask = nib.load(path)
+    matches = [case_id for case_id, ct in cts.items() if same_grid(mask, nib.load(ct))]
+    hint = f"; same voxel grid as {' and '.join(matches)}" if matches else ""
+    return f"no CT has this name{hint}. Add it to a mapping CSV"
 
 
 def ingest_reference_masks(
@@ -263,67 +213,77 @@ def ingest_reference_masks(
     ct_dir: str | Path,
     output_dir: str | Path,
     *,
+    log_path: str | Path | None = None,
     mapping_csv: str | Path | None = None,
     label: int | None = None,
     allow_resample: bool = False,
     overwrite: bool = False,
-    recursive: bool = True,
-    manifest_path: str | Path | None = None,
+    workers: int = 4,
 ) -> list[IngestRow]:
-    """Match, validate, and write every radiologist mask found under ``source_dir``.
+    """Ingest every ``.nii``/``.nii.gz`` under ``source_dir``; return one row per file.
 
-    Returns one row per matched case, ``unmatched`` rows for files that match no CT,
-    and ``error`` rows for cases with more than one candidate file.
+    With a mapping CSV only the files it lists are used. ``log_path`` records where each
+    mask in the study came from, with the source file's SHA-256. A later run uses it to
+    tell unchanged masks from corrected ones.
     """
-    source = Path(source_dir)
-    output = Path(output_dir)
-    if source.resolve() == output.resolve():
-        raise ValueError("source_dir must differ from output_dir (data/radiologist_masks)")
-    cts = list_nifti_cases(ct_dir)
-    mapping = read_mapping_csv(mapping_csv) if mapping_csv else None
-    matches, unmatched = match_sources(source, cts, mapping=mapping, recursive=recursive)
+    source_dir, output_dir = Path(source_dir), Path(output_dir)
+    log_path = Path(log_path) if log_path else None
+    if not source_dir.is_dir():
+        raise FileNotFoundError(f"Radiologist mask folder not found: {source_dir}")
+    if source_dir.resolve() == output_dir.resolve():
+        raise ValueError("The radiologists' folder must not be data/radiologist_masks itself")
 
+    cts = list_nifti_cases(ct_dir)
+    previous = _read_log(log_path)
+    files = {
+        path.relative_to(source_dir).as_posix(): path
+        for path in sorted(source_dir.rglob("*.nii*"))
+        if path.name.endswith((".nii", ".nii.gz")) and not path.name.startswith(".")
+    }
+
+    # Decide which CT each file belongs to.
     rows: list[IngestRow] = []
-    for case_id in sorted(matches):
-        candidates = matches[case_id]
-        if len(candidates) > 1:
-            names = ", ".join(path.relative_to(source).as_posix() for path, _ in candidates)
-            rows.append(
-                IngestRow(
-                    case_id,
-                    names,
-                    "error",
-                    message="several masks match this CT; keep one or use a mapping CSV",
-                )
-            )
-            continue
-        path, mapped_label = candidates[0]
-        rows.append(
-            ingest_one(
-                case_id,
-                path,
+    matched: dict[str, list[tuple[str, int | None]]] = {}
+    if mapping_csv:
+        for name, (case_id, mapped_label) in read_mapping_csv(mapping_csv).items():
+            if name not in files:
+                rows.append(IngestRow(case_id, name, "error", message="mapped file not found"))
+            elif case_id not in cts:
+                rows.append(IngestRow(case_id, name, "error", message="mapped CT not found"))
+            else:
+                chosen = label if mapped_label is None else mapped_label
+                matched.setdefault(case_id, []).append((name, chosen))
+    else:
+        for name, path in files.items():
+            case_id = _match_by_name(path, source_dir, set(cts))
+            if case_id is None:
+                hint = _same_grid_hint(path, cts)
+                rows.append(IngestRow("", name, "unmatched", message=hint))
+            else:
+                matched.setdefault(case_id, []).append((name, label))
+
+    def ingest(case_id: str) -> IngestRow:
+        names = [name for name, _ in matched[case_id]]
+        row = IngestRow(case_id, ", ".join(names), "error")
+        if len(names) > 1:
+            return replace(row, message="several masks for one CT; keep one or map it")
+        try:
+            return _ingest_one(
+                row,
+                files[names[0]],
                 cts[case_id],
-                output,
-                label=mapped_label if mapped_label is not None else label,
-                allow_resample=allow_resample,
-                overwrite=overwrite,
-                source_root=source,
+                output_dir / f"{case_id}.nii.gz",
+                matched[case_id][0][1],
+                previous.get(case_id),
+                allow_resample,
+                overwrite,
             )
-        )
-    rows.extend(
-        IngestRow(
-            "",
-            path.relative_to(source).as_posix(),
-            "unmatched",
-            message="no CT with a matching name; add it to a mapping CSV",
-        )
-        for path in unmatched
-    )
-    if manifest_path:
-        manifest = Path(manifest_path)
-        manifest.parent.mkdir(parents=True, exist_ok=True)
-        with manifest.open("w", newline="", encoding="utf-8") as stream:
-            writer = csv.DictWriter(stream, fieldnames=[f.name for f in fields(IngestRow)])
-            writer.writeheader()
-            writer.writerows(row.to_dict() for row in rows)
+        except Exception as exc:  # one bad file must not stop the others
+            return replace(row, message=str(exc))
+
+    with ThreadPoolExecutor(workers) as pool:
+        rows = [*pool.map(ingest, sorted(matched)), *rows]
+    if log_path:
+        in_study = {r.case_id: r for r in rows if r.status in ("written", "unchanged")}
+        _write_log({**previous, **in_study}, log_path)
     return rows

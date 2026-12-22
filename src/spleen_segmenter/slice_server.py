@@ -1,4 +1,9 @@
-"""Local localhost viewer for CT + mask overlay (no Jupyter widgets)."""
+"""Optional full-resolution viewer in the browser: every slice, adjustable window.
+
+The notebook uses the lighter `notebook_viewer`. Start this one from Python with::
+
+    start_overlay_server("data/ct", "data/predictions", "data/radiologist_masks")
+"""
 
 from __future__ import annotations
 
@@ -11,125 +16,79 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import nibabel as nib
-import numpy as np
-from PIL import Image
+
+from spleen_segmenter.images import (
+    PLANE_AXIS,
+    display_slice,
+    display_spacing,
+    draw_overlay,
+    largest_slice,
+    list_nifti_cases,
+    ras_spacing,
+    read_hu,
+    read_mask,
+    to_picture,
+    to_ras,
+)
 
 _SERVER: ThreadingHTTPServer | None = None
 _CONFIG: dict[str, Path] | None = None
 
 
-def _stem(path: Path) -> str:
-    name = path.name
-    if name.endswith(".nii.gz"):
-        return name[:-7]
-    return path.stem
-
-
-def _index_dir(directory: Path) -> dict[str, Path]:
-    if not directory.is_dir():
-        return {}
-    indexed: dict[str, Path] = {}
-    for path in (*directory.glob("*.nii"), *directory.glob("*.nii.gz")):
-        indexed[_stem(path)] = path
-    return indexed
-
-
 def _case_list() -> list[dict[str, object]]:
     assert _CONFIG is not None
-    cts = _index_dir(_CONFIG["ct"])
-    preds = _index_dir(_CONFIG["pred"])
-    refs = _index_dir(_CONFIG["ref"])
-    rows = []
-    for case_id in sorted(cts):
-        if case_id not in preds:
-            continue
-        rows.append(
-            {
-                "id": case_id,
-                "has_reference": case_id in refs,
-            }
-        )
-    return rows
+    monai, radiologist = list_nifti_cases(_CONFIG["pred"]), list_nifti_cases(_CONFIG["ref"])
+    return [
+        {"id": case_id, "has_reference": case_id in radiologist}
+        for case_id in list_nifti_cases(_CONFIG["ct"])
+        if case_id in monai
+    ]
 
 
 @lru_cache(maxsize=3)
 def _load_case(case_id: str) -> dict[str, object]:
     assert _CONFIG is not None
-    cts = _index_dir(_CONFIG["ct"])
-    preds = _index_dir(_CONFIG["pred"])
-    refs = _index_dir(_CONFIG["ref"])
-    if case_id not in cts or case_id not in preds:
-        raise KeyError(case_id)
-    ct_img = nib.load(str(cts[case_id]))
-    pred_img = nib.load(str(preds[case_id]))
-    ct = np.asanyarray(ct_img.dataobj)
-    pred = np.asanyarray(pred_img.dataobj) > 0
-    if pred.shape != ct.shape:
-        raise ValueError(f"{case_id} prediction shape {pred.shape} != CT {ct.shape}")
-    ref = None
-    if case_id in refs:
-        ref_img = nib.load(str(refs[case_id]))
-        ref = np.asanyarray(ref_img.dataobj) > 0
-        if ref.shape != ct.shape:
-            print(f"warning: {case_id} radiologist mask shape {ref.shape} != CT {ct.shape}")
-            ref = None
-    spacing = tuple(float(v) for v in ct_img.header.get_zooms()[:3])
+    ct_path = list_nifti_cases(_CONFIG["ct"])[case_id]
+    radiologist_path = list_nifti_cases(_CONFIG["ref"]).get(case_id)
+    affine = nib.load(ct_path).affine
     return {
-        "ct": ct,
-        "pred": pred,
-        "ref": ref,
-        "spacing": spacing,
-        "shape": tuple(int(v) for v in ct.shape),
-        "pred_voxels": int(pred.sum()),
+        "ct": to_ras(read_hu(ct_path), affine),
+        "pred": to_ras(read_mask(list_nifti_cases(_CONFIG["pred"])[case_id]), affine),
+        "ref": to_ras(read_mask(radiologist_path), affine) if radiologist_path else None,
+        "spacing": ras_spacing(affine),
     }
 
 
-def _slice_2d(volume: np.ndarray, plane: str, index: int) -> np.ndarray:
-    axis = {"sagittal": 0, "coronal": 1, "axial": 2}[plane]
-    index = int(np.clip(index, 0, volume.shape[axis] - 1))
-    if plane == "axial":
-        sl = volume[:, :, index]
-    elif plane == "coronal":
-        sl = volume[:, index, :]
-    else:
-        sl = volume[index, :, :]
-    return np.rot90(sl)
+def _case_info(case_id: str) -> dict[str, object]:
+    case = _load_case(case_id)
+    monai, radiologist = case["pred"], case["ref"]
+    marked = monai if radiologist is None else monai | radiologist
+    return {
+        "shape": monai.shape,
+        "spacing": case["spacing"],
+        "pred_voxels": int(monai.sum()),
+        "has_reference": radiologist is not None,
+        "best": {plane: largest_slice(marked, plane) for plane in PLANE_AXIS},
+    }
 
 
-def _window_uint8(ct_slice: np.ndarray, center: float, width: float) -> np.ndarray:
-    lower = center - width / 2
-    upper = center + width / 2
-    if upper <= lower:
-        upper = lower + 1
-    scaled = (np.clip(ct_slice, lower, upper) - lower) / (upper - lower)
-    return (scaled * 255).astype(np.uint8)
-
-
-def _compose_png(
-    ct_slice: np.ndarray,
-    pred_slice: np.ndarray | None,
-    ref_slice: np.ndarray | None,
-    *,
-    center: float,
-    width: float,
-    opacity: float,
-    show_pred: bool,
-    show_ref: bool,
-) -> bytes:
-    gray = _window_uint8(ct_slice, center, width)
-    rgb = np.stack([gray, gray, gray], axis=-1).astype(np.float32)
-    opacity = float(np.clip(opacity, 0, 1))
-    ref = ref_slice if show_ref and ref_slice is not None else np.zeros(gray.shape, bool)
-    pred = pred_slice if show_pred and pred_slice is not None else np.zeros(gray.shape, bool)
-    for region, colour in (
-        (ref & ~pred, (0, 255, 0)),
-        (pred & ~ref, (255, 0, 0)),
-        (ref & pred, (255, 255, 0)),
-    ):
-        rgb[region] = (1.0 - opacity) * rgb[region] + opacity * np.array(colour)
-    image = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), mode="RGB")
+def _slice_jpeg(query: dict[str, str]) -> bytes:
+    case, plane = _load_case(query["case"]), query.get("plane", "axial")
+    last = case["ct"].shape[PLANE_AXIS[plane]] - 1
+    index = min(max(int(query.get("index", 0)), 0), last)
+    show = {"pred": query.get("pred") != "0", "ref": query.get("ref") != "0"}
+    masks = [
+        display_slice(case[name], plane, index) if show[name] and case[name] is not None else None
+        for name in ("ref", "pred")
+    ]
+    rgb = draw_overlay(
+        display_slice(case["ct"], plane, index),
+        *masks,
+        window=(float(query.get("center", 40)), float(query.get("width", 400))),
+        opacity=float(query.get("opacity", 0.45)),
+    )
     buffer = io.BytesIO()
-    image.save(buffer, format="JPEG", quality=85)
+    to_picture(rgb, display_spacing(case["spacing"], plane), 900).save(buffer, "JPEG", quality=85)
     return buffer.getvalue()
 
 
@@ -304,59 +263,11 @@ class OverlayHandler(BaseHTTPRequestHandler):
                 )
                 return
             if path == "/info":
-                payload = _load_case(query["case"])
-                shape = payload["shape"]
-                pred = payload["pred"]
-                if payload["ref"] is not None:
-                    pred = pred | payload["ref"]
-                if pred.any():
-                    best = {
-                        "sagittal": int(np.argmax(pred.sum(axis=(1, 2)))),
-                        "coronal": int(np.argmax(pred.sum(axis=(0, 2)))),
-                        "axial": int(np.argmax(pred.sum(axis=(0, 1)))),
-                    }
-                else:
-                    best = {
-                        "sagittal": shape[0] // 2,
-                        "coronal": shape[1] // 2,
-                        "axial": shape[2] // 2,
-                    }
-                self._send(
-                    200,
-                    json.dumps(
-                        {
-                            "shape": list(shape),
-                            "spacing": list(payload["spacing"]),
-                            "pred_voxels": payload["pred_voxels"],
-                            "has_reference": payload["ref"] is not None,
-                            "best": best,
-                        }
-                    ).encode("utf-8"),
-                    "application/json",
-                )
+                body = json.dumps(_case_info(query["case"])).encode("utf-8")
+                self._send(200, body, "application/json")
                 return
             if path == "/slice":
-                payload = _load_case(query["case"])
-                plane = query.get("plane", "axial")
-                index = int(query.get("index", "0"))
-                ct_slice = _slice_2d(payload["ct"], plane, index)
-                pred_slice = _slice_2d(payload["pred"], plane, index)
-                ref_slice = (
-                    _slice_2d(payload["ref"], plane, index)
-                    if payload["ref"] is not None
-                    else None
-                )
-                png = _compose_png(
-                    ct_slice,
-                    pred_slice,
-                    ref_slice,
-                    center=float(query.get("center", "40")),
-                    width=float(query.get("width", "400")),
-                    opacity=float(query.get("opacity", "0.45")),
-                    show_pred=query.get("pred", "1") == "1",
-                    show_ref=query.get("ref", "1") == "1",
-                )
-                self._send(200, png, "image/jpeg")
+                self._send(200, _slice_jpeg(query), "image/jpeg")
                 return
             self._send(404, b"not found", "text/plain")
         except Exception as exc:

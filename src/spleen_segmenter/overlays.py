@@ -1,327 +1,199 @@
-"""Static overlays of radiologist vs MONAI masks, and score plots across the model.
-
-Slices are shown in a fixed patient orientation whatever the NIfTI axis order:
-axial and coronal in radiological convention (patient right on the viewer's left),
-sagittal with anterior on the left. Orientation letters mark every panel edge.
-Colours are exclusive: green = radiologist only, red = MONAI only, yellow = both.
-Figures are built without pyplot so batch export does not leak memory.
-"""
+"""Figures: radiologist vs MONAI for each case, and scores for the whole study."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 import nibabel as nib
 import numpy as np
 import pandas as pd
 from matplotlib.figure import Figure
-from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
-from nibabel.orientations import apply_orientation, io_orientation
 
-from spleen_segmenter.evaluation import list_nifti_cases
+from spleen_segmenter.images import (
+    BOTH_RGB,
+    MONAI_RGB,
+    PLANE_AXIS,
+    PLANE_EDGES,
+    RADIOLOGIST_RGB,
+    display_slice,
+    display_spacing,
+    draw_overlay,
+    largest_slice,
+    list_nifti_cases,
+    ras_spacing,
+    read_hu,
+    read_mask,
+    to_ras,
+)
+from spleen_segmenter.scoring import scores_per_animal
 
-REFERENCE_RGB = (0.0, 0.85, 0.0)
-PREDICTION_RGB = (0.95, 0.1, 0.1)
-OVERLAP_RGB = (1.0, 0.9, 0.0)
-# Canonical (RAS) axis that each plane cuts through.
-PLANE_AXIS = {"sagittal": 0, "coronal": 1, "axial": 2}
-# Edge letters (left, right, top, bottom) after _display() for each plane.
-PLANE_LETTERS = {
-    "axial": ("R", "L", "A", "P"),
-    "coronal": ("R", "L", "S", "I"),
-    "sagittal": ("A", "P", "S", "I"),
-}
-
-
-def _load_mask(path: Path | None, shape: tuple[int, ...]) -> np.ndarray | None:
-    if path is None or not Path(path).is_file():
-        return None
-    image = nib.load(str(path))
-    if tuple(image.shape) != tuple(shape):
-        raise ValueError(f"{Path(path).name} shape {image.shape} != CT {shape}")
-    return np.asanyarray(image.dataobj) > 0
+BLUE = "#4073d9"
+RED = "#d62728"
 
 
-def _canonical_slice(
-    data: object,
-    ornt: np.ndarray,
-    plane: str,
-    voxel_index: int,
-) -> np.ndarray:
-    """Cut one slice from a voxel array/proxy and return it in RAS axis order.
+@dataclass(frozen=True, slots=True)
+class Panel:
+    """One plane of a case, ready to draw."""
 
-    Slicing the proxy reads one slab, so the full CT never has to be in memory.
-    """
-    canonical_axis = PLANE_AXIS[plane]
-    voxel_axis = int(np.flatnonzero(ornt[:, 0] == canonical_axis)[0])
-    slicer = [slice(None)] * 3
-    slicer[voxel_axis] = slice(voxel_index, voxel_index + 1)
-    slab = np.asanyarray(data[tuple(slicer)])
-    return np.take(apply_orientation(slab, ornt), 0, axis=canonical_axis)
+    plane: str
+    index: int
+    picture: np.ndarray
+    spacing_mm: tuple[float, float]
 
 
-def _display(canonical_2d: np.ndarray, plane: str) -> np.ndarray:
-    """Map a RAS-ordered 2D slice to (rows, cols) for display (see module docstring)."""
-    # axial: (x=R, y=A) ; coronal: (x=R, z=S) ; sagittal: (y=A, z=S)
-    image = canonical_2d.T[::-1, :]  # rows: A/S at the top
-    return image[:, ::-1]  # cols: R (axial/coronal) or A (sagittal) on the left
-
-
-def _plane_spacing(zooms: np.ndarray, ornt: np.ndarray, plane: str) -> tuple[float, float]:
-    """(row_mm, col_mm) of the displayed slice."""
-    canonical_zooms = np.empty(3)
-    for voxel_axis, (canonical_axis, _flip) in enumerate(ornt):
-        canonical_zooms[int(canonical_axis)] = zooms[voxel_axis]
-    in_plane = [axis for axis in range(3) if axis != PLANE_AXIS[plane]]
-    col_axis, row_axis = in_plane  # display rows come from the second in-plane axis
-    return float(canonical_zooms[row_axis]), float(canonical_zooms[col_axis])
-
-
-def _best_voxel_index(mask: np.ndarray | None, ornt: np.ndarray, plane: str, length: int) -> int:
-    voxel_axis = int(np.flatnonzero(ornt[:, 0] == PLANE_AXIS[plane])[0])
-    if mask is None or not mask.any():
-        return length // 2
-    other = tuple(axis for axis in range(3) if axis != voxel_axis)
-    return int(np.argmax(mask.sum(axis=other)))
-
-
-def _window(ct: np.ndarray, center: float, width: float) -> np.ndarray:
-    low, high = center - width / 2, center + width / 2
-    return np.clip((ct.astype(np.float32) - low) / max(high - low, 1.0), 0, 1)
-
-
-def _composite(
-    gray: np.ndarray,
-    reference: np.ndarray | None,
-    prediction: np.ndarray | None,
-    opacity: float,
-) -> np.ndarray:
-    rgb = np.repeat(gray[..., None], 3, axis=-1)
-    ref = np.zeros(gray.shape, bool) if reference is None else reference
-    pred = np.zeros(gray.shape, bool) if prediction is None else prediction
-    for region, colour in (
-        (ref & ~pred, REFERENCE_RGB),
-        (pred & ~ref, PREDICTION_RGB),
-        (ref & pred, OVERLAP_RGB),
-    ):
-        rgb[region] = (1 - opacity) * rgb[region] + opacity * np.asarray(colour)
-    return rgb
-
-
-def _crop_box(masks: list[np.ndarray | None], shape: tuple[int, int], margin_px: tuple[int, int]):
-    union = np.zeros(shape, bool)
-    for mask in masks:
-        if mask is not None:
-            union |= mask
-    if not union.any():
+def _zoom(
+    masks: list[np.ndarray], spacing_mm: tuple[float, float], margin_mm: float
+) -> tuple[slice, ...]:
+    """Slices that crop to the masks plus a margin (the whole picture if all are empty)."""
+    marked = np.logical_or.reduce(masks)
+    if not marked.any():
         return slice(None), slice(None)
-    rows = np.flatnonzero(union.any(axis=1))
-    cols = np.flatnonzero(union.any(axis=0))
-    return (
-        slice(max(0, rows[0] - margin_px[0]), min(shape[0], rows[-1] + margin_px[0] + 1)),
-        slice(max(0, cols[0] - margin_px[1]), min(shape[1], cols[-1] + margin_px[1] + 1)),
-    )
-
-
-def _format(value: object, digits: int = 3) -> str:
-    try:
-        number = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return "n/a"
-    if np.isnan(number):
-        return "n/a"
-    if np.isinf(number):
-        return "inf"
-    return f"{number:.{digits}f}"
-
-
-def case_overlay_figure(
-    case_id: str,
-    ct_path: str | Path,
-    reference_path: str | Path | None,
-    prediction_path: str | Path | None,
-    *,
-    scores: Mapping[str, object] | None = None,
-    window: tuple[float, float] = (40.0, 400.0),
-    opacity: float = 0.45,
-    zoom_margin_mm: float | None = 40.0,
-) -> Figure:
-    """Three-plane overlay at the slices with the largest radiologist mask area.
-
-    If the radiologist mask is missing or empty the MONAI mask chooses the slices.
-    ``zoom_margin_mm=None`` shows the full field of view.
-    """
-    ct_image = nib.load(str(ct_path))
-    shape = tuple(int(v) for v in ct_image.shape[:3])
-    ornt = io_orientation(ct_image.affine)
-    zooms = np.asarray(ct_image.header.get_zooms()[:3], dtype=float)
-    reference = _load_mask(Path(reference_path) if reference_path else None, shape)
-    prediction = _load_mask(Path(prediction_path) if prediction_path else None, shape)
-    chooser = reference if reference is not None and reference.any() else prediction
-
-    figure = Figure(figsize=(15, 5.6), facecolor="white")
-    axes = figure.subplots(1, 3)
-    for ax, plane in zip(axes, ("axial", "coronal", "sagittal"), strict=True):
-        voxel_axis = int(np.flatnonzero(ornt[:, 0] == PLANE_AXIS[plane])[0])
-        index = _best_voxel_index(chooser, ornt, plane, shape[voxel_axis])
-        ct2d = _display(_canonical_slice(ct_image.dataobj, ornt, plane, index), plane)
-        ref2d = None if reference is None else _display(
-            _canonical_slice(reference, ornt, plane, index), plane)
-        pred2d = None if prediction is None else _display(
-            _canonical_slice(prediction, ornt, plane, index), plane)
-        row_mm, col_mm = _plane_spacing(zooms, ornt, plane)
-        if zoom_margin_mm is not None:
-            margin = (int(zoom_margin_mm / row_mm), int(zoom_margin_mm / col_mm))
-            rows, cols = _crop_box([ref2d, pred2d], ct2d.shape, margin)
-            ct2d = ct2d[rows, cols]
-            ref2d = None if ref2d is None else ref2d[rows, cols]
-            pred2d = None if pred2d is None else pred2d[rows, cols]
-        extent = (0.0, ct2d.shape[1] * col_mm, ct2d.shape[0] * row_mm, 0.0)
-        ax.imshow(
-            _composite(_window(ct2d, *window), ref2d, pred2d, opacity),
-            extent=extent,
-            interpolation="nearest",
+    return tuple(
+        slice(max(0, hits[0] - round(margin_mm / mm)), hits[-1] + round(margin_mm / mm) + 1)
+        for hits, mm in zip(
+            (np.flatnonzero(marked.any(axis=1)), np.flatnonzero(marked.any(axis=0))),
+            spacing_mm,
+            strict=True,
         )
-        for mask, colour in ((ref2d, REFERENCE_RGB), (pred2d, PREDICTION_RGB)):
-            if mask is not None and mask.any() and not mask.all():
-                ax.contour(mask.astype(float), levels=[0.5], colors=[colour],
-                           linewidths=0.9, extent=extent, origin="upper")
-        left, right, top, bottom = PLANE_LETTERS[plane]
-        for text, xy, align in (
-            (left, (0.02, 0.5), ("left", "center")),
-            (right, (0.98, 0.5), ("right", "center")),
-            (top, (0.5, 0.98), ("center", "top")),
-            (bottom, (0.5, 0.02), ("center", "bottom")),
-        ):
-            ax.text(*xy, text, transform=ax.transAxes, ha=align[0], va=align[1],
-                    color="white", fontsize=10, fontweight="bold")
-        ax.set_title(f"{plane}  slice {index}", fontsize=11)
-        ax.set_xticks([])
-        ax.set_yticks([])
-
-    scores = scores or {}
-    title = (
-        f"{case_id}    IoU {_format(scores.get('jaccard'))}    "
-        f"Dice {_format(scores.get('dice'))}    "
-        f"HD95 {_format(scores.get('hausdorff95_mm'), 1)} mm    "
-        f"volume ref {_format(scores.get('reference_volume_ml'), 1)} / "
-        f"MONAI {_format(scores.get('prediction_volume_ml'), 1)} ml"
     )
-    if reference is None:
-        title = f"{case_id}    no radiologist mask"
-    figure.suptitle(title, fontsize=12)
+
+
+def case_panels(
+    ct_path: str | Path,
+    radiologist_path: str | Path | None,
+    monai_path: str | Path | None,
+    *,
+    margin_mm: float = 40.0,
+) -> list[Panel]:
+    """Cut the three planes through the largest part of the radiologist's spleen.
+
+    MONAI's mask picks the slices when the radiologist's is missing or empty.
+    """
+    affine = nib.load(ct_path).affine
+    ct = to_ras(read_hu(ct_path), affine)
+    radiologist, monai = (
+        to_ras(read_mask(path), affine) if path else np.zeros(ct.shape, dtype=bool)
+        for path in (radiologist_path, monai_path)
+    )
+    guide = radiologist if radiologist.any() else monai
+    panels = []
+    for plane in PLANE_AXIS:
+        index = largest_slice(guide, plane)
+        spacing = display_spacing(ras_spacing(affine), plane)
+        layers = [display_slice(volume, plane, index) for volume in (ct, radiologist, monai)]
+        crop = _zoom(layers[1:], spacing, margin_mm)
+        picture = draw_overlay(*(layer[crop] for layer in layers))
+        panels.append(Panel(plane, index, picture, spacing))
+    return panels
+
+
+def case_figure(panels: list[Panel], title: str) -> Figure:
+    """Draw the three planes of one case side by side."""
+    figure = Figure(figsize=(15, 5.8))
+    for ax, panel in zip(figure.subplots(1, 3), panels, strict=True):
+        ax.imshow(panel.picture, aspect=panel.spacing_mm[0] / panel.spacing_mm[1])
+        ax.set(title=f"{panel.plane}, slice {panel.index}", xticks=[], yticks=[])
+        places = ((0.02, 0.5), (0.98, 0.5), (0.5, 0.97), (0.5, 0.03))
+        for letter, (x, y) in zip(PLANE_EDGES[panel.plane], places, strict=True):
+            ax.text(x, y, letter, transform=ax.transAxes, color="white", weight="bold",
+                    ha="center", va="center")  # fmt: skip
+    figure.suptitle(title)
     figure.legend(
         handles=[
-            Patch(color=REFERENCE_RGB, label="radiologist only"),
-            Patch(color=PREDICTION_RGB, label="MONAI only"),
-            Patch(color=OVERLAP_RGB, label="both"),
+            Patch(color=np.array(rgb) / 255, label=label)
+            for rgb, label in (
+                (RADIOLOGIST_RGB, "radiologist only"),
+                (MONAI_RGB, "MONAI only"),
+                (BOTH_RGB, "both"),
+            )
         ],
         loc="lower center",
         ncol=3,
         frameon=False,
     )
-    figure.subplots_adjust(left=0.01, right=0.99, top=0.87, bottom=0.08, wspace=0.04)
+    figure.subplots_adjust(left=0.01, right=0.99, top=0.86, bottom=0.08, wspace=0.04)
     return figure
+
+
+def _title(row: Mapping[str, object]) -> str:
+    if row["status"] not in ("scored", "no_spleen"):
+        return f"{row['case_id']}   {row['message']}"
+    title = f"{row['case_id']}   IoU {row['iou']:.3f}   Dice {row['dice']:.3f}"
+    if pd.notna(row["hd95_mm"]):
+        title += f"   HD95 {row['hd95_mm']:.1f} mm"
+    title += f"   radiologist {row['radiologist_ml']:.1f} ml, MONAI {row['monai_ml']:.1f} ml"
+    return f"{title}\n{row['message']}" if row["message"] else title
 
 
 def save_case_overlays(
     scores: pd.DataFrame,
     ct_dir: str | Path,
-    reference_dir: str | Path,
-    prediction_dir: str | Path,
+    radiologist_dir: str | Path,
+    monai_dir: str | Path,
     output_dir: str | Path,
     *,
-    dpi: int = 110,
-    progress: bool = True,
-    **figure_kwargs: object,
-) -> pd.DataFrame:
-    """Write ``<case_id>.png`` for every row of ``scores``. Returns path/error per case."""
+    workers: int = 3,
+) -> dict[str, Path]:
+    """Save ``<case_id>.png`` for each case that could be drawn; return the paths.
+
+    Volumes load in parallel; drawing stays in one thread because matplotlib requires it.
+    """
     cts = list_nifti_cases(ct_dir)
-    refs = list_nifti_cases(reference_dir)
-    preds = list_nifti_cases(prediction_dir)
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    rows = []
-    for index, row in enumerate(scores.to_dict("records"), start=1):
-        case_id = str(row["case_id"])
-        if progress:
-            print(f"overlay {index}/{len(scores)}  {case_id}", flush=True)
-        if row.get("status") == "non_volumetric" or case_id not in cts:
-            rows.append({"case_id": case_id, "png": "", "error": "skipped"})
-            continue
-        try:
-            figure = case_overlay_figure(
-                case_id, cts[case_id], refs.get(case_id), preds.get(case_id),
-                scores=row, **figure_kwargs,
-            )
-            path = out / f"{case_id}.png"
-            figure.savefig(path, dpi=dpi)
-            rows.append({"case_id": case_id, "png": str(path), "error": ""})
-        except Exception as exc:
-            rows.append({"case_id": case_id, "png": "", "error": str(exc)})
-    return pd.DataFrame(rows)
+    radiologist, monai = list_nifti_cases(radiologist_dir), list_nifti_cases(monai_dir)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    rows = scores[~scores["status"].isin(["error", "scout"])].to_dict("records")
+
+    def load(row: dict[str, object]) -> list[Panel]:
+        case_id = row["case_id"]
+        return case_panels(cts[case_id], radiologist.get(case_id), monai.get(case_id))
+
+    saved: dict[str, Path] = {}
+    remaining = iter(rows)
+    with ThreadPoolExecutor(workers) as pool:
+        while batch := list(islice(remaining, workers)):
+            for row, panels in zip(batch, pool.map(load, batch), strict=True):
+                path = output_dir / f"{row['case_id']}.png"
+                case_figure(panels, _title(row)).savefig(path, dpi=110)
+                saved[row["case_id"]] = path
+    return saved
 
 
-def score_distribution_figure(scores: pd.DataFrame) -> Figure:
-    """Per-case IoU ranking, IoU/Dice distributions, and Bland-Altman volume agreement."""
-    scored = scores[scores["status"] == "scored"] if "status" in scores else scores
-    figure = Figure(figsize=(16, 5.2), facecolor="white")
-    rank_ax, dist_ax, ba_ax = figure.subplots(
-        1, 3, gridspec_kw={"width_ratios": [1.6, 1.0, 1.2]}
+def study_figure(scores: pd.DataFrame) -> Figure:
+    """IoU of every series, IoU and Dice per animal, and volume agreement per animal."""
+    figure = Figure(figsize=(16, 5.2), layout="constrained")
+    ranking, overlap, volume = figure.subplots(1, 3, width_ratios=[1.6, 0.9, 1.2])
+    scored = scores[scores["status"] == "scored"].sort_values("iou", ascending=False)
+    animals = scores_per_animal(scores)
+
+    places = np.arange(len(scored))
+    ranking.bar(places, scored["iou"], color=BLUE)
+    failed = (scored["iou"] == 0).to_numpy()
+    # A failed case has no bar, so mark it.
+    ranking.scatter(places[failed], np.full(failed.sum(), 0.02), marker="x", color=RED, zorder=3)
+    ranking.set_xticks(places, scored["case_id"].str[:8], rotation=90, fontsize=8)
+    ranking.set(ylim=(0, 1), ylabel="IoU", title="IoU by series (red x = spleen missed)")
+
+    jitter = np.random.default_rng(0).uniform(-0.12, 0.12, len(animals))
+    for place, name in enumerate(("iou", "dice"), start=1):
+        overlap.boxplot(animals[name], positions=[place], widths=0.5, showfliers=False)
+        overlap.scatter(place + jitter, animals[name], s=16, alpha=0.7, color=BLUE)
+    overlap.set_xticks([1, 2], ["IoU", "Dice"])
+    overlap.set(ylim=(-0.02, 1.02), title=f"Overlap by animal (n={len(animals)})")
+
+    truth, predicted = animals["radiologist_ml"], animals["monai_ml"]
+    limit = 1.05 * max(truth.max(), predicted.max()) if len(animals) else 1
+    volume.plot([0, limit], [0, limit], color="grey", linewidth=1)
+    volume.scatter(truth, predicted, s=22, color=BLUE)
+    volume.set(
+        xlabel="radiologist volume (ml)",
+        ylabel="MONAI volume (ml)",
+        title="Spleen volume by animal (line = perfect)",
+        aspect="equal",
     )
-    if scored.empty:
-        for ax in (rank_ax, dist_ax, ba_ax):
-            ax.text(0.5, 0.5, "no scored cases", ha="center", va="center")
-            ax.set_axis_off()
-        return figure
-
-    ranked = scored.sort_values("jaccard", ascending=False)
-    labels = [str(case)[:8] for case in ranked["case_id"]]
-    rank_ax.bar(range(len(ranked)), ranked["jaccard"], color=(0.25, 0.45, 0.85))
-    # Empty predictions have IoU 0 (no bar), so mark them explicitly.
-    empty = np.flatnonzero(ranked["prediction_volume_ml"].to_numpy(dtype=float) == 0)
-    if empty.size:
-        rank_ax.scatter(empty, np.full(empty.size, 0.03), marker="x", s=40,
-                        color=PREDICTION_RGB, zorder=3)
-    for threshold in (0.5, 0.7):
-        rank_ax.axhline(threshold, color="grey", linestyle=":", linewidth=1)
-    rank_ax.set_xticks(range(len(ranked)), labels, rotation=90, fontsize=7)
-    rank_ax.set_ylim(0, 1)
-    rank_ax.set_ylabel("IoU (Jaccard)")
-    rank_ax.set_title(f"Per-case IoU (n={len(ranked)}; red x = empty MONAI prediction)")
-
-    data = [scored["jaccard"].astype(float), scored["dice"].astype(float)]
-    dist_ax.boxplot(data, tick_labels=["IoU", "Dice"], widths=0.5, showfliers=False)
-    rng = np.random.default_rng(0)
-    for position, values in enumerate(data, start=1):
-        jitter = rng.uniform(-0.12, 0.12, size=len(values))
-        dist_ax.scatter(position + jitter, values, s=16, alpha=0.7, color=(0.25, 0.45, 0.85))
-    dist_ax.set_ylim(0, 1)
-    dist_ax.set_title("Overlap across the model")
-
-    reference = scored["reference_volume_ml"].astype(float)
-    prediction = scored["prediction_volume_ml"].astype(float)
-    mean = (reference + prediction) / 2
-    difference = prediction - reference
-    ba_ax.scatter(mean, difference, s=18, color=(0.25, 0.45, 0.85))
-    handles = []
-    if len(difference) > 1:
-        bias = float(difference.mean())
-        sd = float(difference.std(ddof=1))
-        for value, style in ((bias, "-"), (bias - 1.96 * sd, "--"), (bias + 1.96 * sd, "--")):
-            ba_ax.axhline(value, color="grey", linestyle=style, linewidth=1)
-        handles = [
-            Line2D([], [], color="grey", label=f"bias {bias:+.1f} ml"),
-            Line2D([], [], color="grey", linestyle="--",
-                   label=f"95% LoA {bias - 1.96 * sd:+.1f} to {bias + 1.96 * sd:+.1f}"),
-        ]
-    ba_ax.axhline(0, color="black", linewidth=0.6)
-    ba_ax.set_xlabel("mean of radiologist and MONAI volume (ml)")
-    ba_ax.set_ylabel("MONAI - radiologist (ml)")
-    ba_ax.set_title("Volume agreement (Bland-Altman)")
-    if handles:
-        ba_ax.legend(handles=handles, fontsize=8, loc="best")
-    figure.tight_layout()
     return figure

@@ -1,139 +1,77 @@
-"""Environment-backed configuration without secret logging."""
+"""Study settings, read from the environment or an ignored ``.env`` file."""
 
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 
-def _as_bool(value: str, *, name: str) -> bool:
-    normalized = value.strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
+def _as_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name, "").strip().lower()
+    if not value:
+        return default
+    if value in {"1", "true", "yes", "on"}:
         return True
-    if normalized in {"0", "false", "no", "off"}:
+    if value in {"0", "false", "no", "off"}:
         return False
     raise ValueError(f"{name} must be true or false")
 
 
-def _as_positive_int(value: str, *, name: str) -> int:
-    parsed = int(value)
-    if parsed <= 0:
+def _as_seconds(name: str, default: int) -> int:
+    seconds = int(os.getenv(name, "").strip() or default)
+    if seconds <= 0:
         raise ValueError(f"{name} must be positive")
-    return parsed
-
-
-def _path(value: str, root: Path) -> Path:
-    path = Path(value).expanduser()
-    return path if path.is_absolute() else root / path
+    return seconds
 
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    """Runtime settings. The representation intentionally omits credentials."""
+    """Folders and service addresses. Printing it never shows the login."""
 
-    root: Path
-    orthanc_url: str
-    orthanc_username: str
-    orthanc_password: str
-    orthanc_verify_tls: bool
-    orthanc_timeout_seconds: int
+    ct_dir: Path
+    radiologist_source_dir: Path | None
+    radiologist_dir: Path
+    monai_dir: Path
+    report_dir: Path
     monai_label_url: str
     monai_label_timeout_seconds: int
-    ct_nifti_dir: Path
-    radiologist_mask_dir: Path
-    prediction_dir: Path
-    report_dir: Path
+    orthanc_url: str
+    orthanc_verify_tls: bool
+    orthanc_timeout_seconds: int
+    orthanc_username: str = field(repr=False)
+    orthanc_password: str = field(repr=False)
 
     @classmethod
-    def from_env(
-        cls,
-        root: str | Path = ".",
-        *,
-        env_file: str | Path | None = None,
-    ) -> Settings:
-        root_path = Path(root).expanduser().resolve()
-        load_dotenv(env_file or root_path / ".env", override=False)
+    def from_env(cls, root: str | Path = ".") -> Settings:
+        """Read settings; relative folders are taken from ``root``.
 
-        orthanc_url = os.getenv("ORTHANC_URL", "").strip().rstrip("/")
-        if not orthanc_url:
-            raise ValueError("ORTHANC_URL is required; copy .env.example to .env")
-        if not orthanc_url.startswith(("https://", "http://")):
-            raise ValueError("ORTHANC_URL must begin with https:// or http://")
+        The Orthanc address and login may be blank: only importing CTs needs them.
+        """
+        root = Path(root).expanduser().resolve()
+        load_dotenv(root / ".env", override=False)
 
+        def folder(name: str, default: str) -> Path:
+            return root / Path(os.getenv(name, "").strip() or default).expanduser()
+
+        source = os.getenv("RADIOLOGIST_SOURCE_DIR", "").strip()
         return cls(
-            root=root_path,
-            orthanc_url=orthanc_url,
+            ct_dir=folder("CT_NIFTI_DIR", "data/ct"),
+            radiologist_source_dir=root / Path(source).expanduser() if source else None,
+            radiologist_dir=folder("RADIOLOGIST_MASK_DIR", "data/radiologist_masks"),
+            monai_dir=folder("PREDICTION_DIR", "data/predictions"),
+            report_dir=folder("REPORT_DIR", "reports"),
+            monai_label_url=os.getenv("MONAI_LABEL_URL", "").strip() or "http://127.0.0.1:8000",
+            monai_label_timeout_seconds=_as_seconds("MONAI_LABEL_TIMEOUT_SECONDS", 1800),
+            orthanc_url=os.getenv("ORTHANC_URL", "").strip(),
+            orthanc_verify_tls=_as_bool("ORTHANC_VERIFY_TLS", True),
+            orthanc_timeout_seconds=_as_seconds("ORTHANC_TIMEOUT_SECONDS", 120),
             orthanc_username=os.getenv("ORTHANC_USERNAME", ""),
             orthanc_password=os.getenv("ORTHANC_PASSWORD", ""),
-            orthanc_verify_tls=_as_bool(
-                os.getenv("ORTHANC_VERIFY_TLS", "true"),
-                name="ORTHANC_VERIFY_TLS",
-            ),
-            orthanc_timeout_seconds=_as_positive_int(
-                os.getenv("ORTHANC_TIMEOUT_SECONDS", "120"),
-                name="ORTHANC_TIMEOUT_SECONDS",
-            ),
-            monai_label_url=os.getenv(
-                "MONAI_LABEL_URL", "http://127.0.0.1:8000"
-            ).rstrip("/"),
-            monai_label_timeout_seconds=_as_positive_int(
-                os.getenv("MONAI_LABEL_TIMEOUT_SECONDS", "1800"),
-                name="MONAI_LABEL_TIMEOUT_SECONDS",
-            ),
-            ct_nifti_dir=_path(os.getenv("CT_NIFTI_DIR", "data/ct"), root_path),
-            radiologist_mask_dir=_path(
-                os.getenv("RADIOLOGIST_MASK_DIR", "data/radiologist_masks"),
-                root_path,
-            ),
-            prediction_dir=_path(
-                os.getenv("PREDICTION_DIR", "data/predictions"), root_path
-            ),
-            report_dir=_path(os.getenv("REPORT_DIR", "reports"), root_path),
         )
 
-    @classmethod
-    def local_only(cls, root: str | Path = ".") -> Settings:
-        """Settings for offline work (mask ingest, scoring, overlays) with no Orthanc
-        login. Paths still honour the same environment variables as `from_env`."""
-        root_path = Path(root).expanduser().resolve()
-        load_dotenv(root_path / ".env", override=False)
-        return cls(
-            root=root_path,
-            orthanc_url="",
-            orthanc_username="",
-            orthanc_password="",
-            orthanc_verify_tls=True,
-            orthanc_timeout_seconds=120,
-            monai_label_url=os.getenv("MONAI_LABEL_URL", "http://127.0.0.1:8000").rstrip("/"),
-            monai_label_timeout_seconds=1800,
-            ct_nifti_dir=_path(os.getenv("CT_NIFTI_DIR", "data/ct"), root_path),
-            radiologist_mask_dir=_path(
-                os.getenv("RADIOLOGIST_MASK_DIR", "data/radiologist_masks"), root_path
-            ),
-            prediction_dir=_path(os.getenv("PREDICTION_DIR", "data/predictions"), root_path),
-            report_dir=_path(os.getenv("REPORT_DIR", "reports"), root_path),
-        )
-
-    def ensure_local_directories(self) -> None:
-        for path in (
-            self.ct_nifti_dir,
-            self.radiologist_mask_dir,
-            self.prediction_dir,
-            self.report_dir,
-        ):
+    def make_folders(self) -> None:
+        for path in (self.ct_dir, self.radiologist_dir, self.monai_dir, self.report_dir):
             path.mkdir(parents=True, exist_ok=True)
-
-    def public_summary(self) -> dict[str, object]:
-        """Return safe configuration details suitable for notebook display."""
-        return {
-            "orthanc_host": self.orthanc_url.split("://", 1)[-1].split("/", 1)[0],
-            "orthanc_verify_tls": self.orthanc_verify_tls,
-            "monai_label_url": self.monai_label_url,
-            "ct_nifti_dir": str(self.ct_nifti_dir),
-            "radiologist_mask_dir": str(self.radiologist_mask_dir),
-            "prediction_dir": str(self.prediction_dir),
-            "report_dir": str(self.report_dir),
-        }

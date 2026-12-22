@@ -1,141 +1,117 @@
-from pathlib import Path
+import json
 
-import matplotlib
-import nibabel as nib
 import numpy as np
 import pandas as pd
 import pytest
+from conftest import AFFINE, SHAPE, cube
 
-from spleen_segmenter.evaluation import binary_metrics
-from spleen_segmenter.overlays import case_overlay_figure, save_case_overlays
-from spleen_segmenter.scoring import bootstrap_mean_ci, score_cases, summarize_scores
+from spleen_segmenter.overlays import save_case_overlays, study_figure
+from spleen_segmenter.run_info import write_run_info
+from spleen_segmenter.scoring import (
+    animal_ids,
+    bootstrap_ci,
+    score_cases,
+    summarize_metrics,
+    summarize_outcomes,
+)
 
-matplotlib.use("Agg")
-
-SHAPE = (20, 18, 24)
-AFFINE = np.diag([-0.8, -0.8, 1.5, 1.0])
-
-
-def _save(path: Path, data: np.ndarray) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    nib.save(nib.Nifti1Image(data, AFFINE), path)
-    return path
+GOOD_IOU = 6**3 / 7**3
 
 
-def _cube(start: int, stop: int) -> np.ndarray:
-    mask = np.zeros(SHAPE, dtype=np.uint8)
-    mask[start:stop, start:stop, start:stop] = 1
-    return mask
-
-
-@pytest.fixture()
-def study(tmp_path: Path) -> tuple[Path, Path, Path]:
-    ct, ref, pred = tmp_path / "ct", tmp_path / "ref", tmp_path / "pred"
-    for case in ("good", "empty", "notrun"):
-        _save(ct / f"{case}.nii.gz", np.full(SHAPE, 40, dtype=np.int16))
-        _save(ref / f"{case}.nii.gz", _cube(5, 12))
-    _save(ct / "scout.nii.gz", np.zeros((20, 18, 2), dtype=np.int16))
-    _save(ref / "scout.nii.gz", np.zeros((20, 18, 2), dtype=np.uint8))
-    _save(pred / "good.nii.gz", _cube(6, 12).astype(np.float32))
-    _save(pred / "empty.nii.gz", np.zeros(SHAPE, dtype=np.float32))
-    return ct, ref, pred
-
-
-def test_score_cases_keeps_every_case_with_a_status(study) -> None:
-    scores = score_cases(*study, progress=False).set_index("case_id")
-
-    assert scores["status"].to_dict() == {
-        "empty": "scored",
-        "good": "scored",
-        "notrun": "not_run",
-        "scout": "non_volumetric",
+@pytest.fixture
+def study(tmp_path, save):
+    """One case of every kind. ``good`` and ``good-repeat`` share a grid: one animal."""
+    folders = tmp_path / "ct", tmp_path / "radiologist", tmp_path / "monai"
+    nothing = np.zeros(SHAPE, np.uint8)
+    cases = {
+        "good": (cube(5, 12), cube(6, 12)),
+        "good-repeat": (cube(5, 12), nothing),
+        "missed": (cube(5, 12), nothing),
+        "misplaced": (cube(5, 12), cube(14, 17)),
+        "no-spleen": (nothing, cube(2, 4)),
+        "not-run": (cube(5, 12), None),
     }
-    assert scores.loc["empty", "jaccard"] == 0.0
-    assert np.isinf(scores.loc["empty", "hausdorff95_mm"])
-    assert scores.loc["good", "jaccard"] == pytest.approx(6**3 / 7**3)
+    for number, (case_id, masks) in enumerate(cases.items()):
+        affine = AFFINE.copy()
+        affine[2, 3] += 0 if case_id == "good-repeat" else 10 * (number + 1)
+        if case_id == "good":
+            affine = AFFINE
+        for folder, data in zip(folders, (np.full(SHAPE, 40, np.int16), *masks), strict=True):
+            if data is not None:
+                save(folder / f"{case_id}.nii.gz", data, affine)
+    for folder in folders:
+        save(folder / "scout.nii.gz", np.zeros((20, 18, 2), np.uint8))
+    return folders
 
 
-def test_summary_counts_failures_and_pools_iou(study) -> None:
-    scores = score_cases(*study, progress=False)
-    metric_table, model_table = summarize_scores(scores, n_boot=500)
-    model = dict(zip(model_table["measure"], model_table["value"], strict=True))
-    iou = metric_table.set_index("metric").loc["jaccard"]
-
-    assert model["scored"] == 2 and model["not_run"] == 1 and model["non_volumetric"] == 1
-    assert model["empty_predictions"] == 1
-    # Pooled IoU = total intersection / total union over both scored cases.
-    assert model["pooled_iou"] == pytest.approx(6**3 / (2 * 7**3))
-    assert iou["n"] == 2 and iou["mean"] == pytest.approx((6**3 / 7**3) / 2)
-    hd = metric_table.set_index("metric").loc["hausdorff95_mm"]
-    assert hd["n_infinite"] == 1 and np.isinf(hd["max"])
-
-
-def test_empty_reference_is_kept_out_of_overlap_summary(study, tmp_path: Path) -> None:
-    ct, ref, pred = study
-    _save(ct / "nospleen.nii.gz", np.full(SHAPE, 40, dtype=np.int16))
-    _save(ref / "nospleen.nii.gz", np.zeros(SHAPE, dtype=np.uint8))
-    _save(pred / "nospleen.nii.gz", _cube(2, 4).astype(np.float32))
-
-    scores = score_cases(ct, ref, pred, progress=False).set_index("case_id")
-    assert scores.loc["nospleen", "status"] == "reference_empty"
-    assert "false positive" in scores.loc["nospleen", "message"]
-
-    metric_table, model_table = summarize_scores(scores.reset_index(), n_boot=200)
-    model = dict(zip(model_table["measure"], model_table["value"], strict=True))
-    assert model["reference_empty"] == 1 and model["reference_empty_false_positive"] == 1
-    assert metric_table.set_index("metric").loc["jaccard", "n"] == 2
+def test_every_case_gets_a_status_and_failures_score_zero(study) -> None:
+    scores = score_cases(*study).set_index("case_id")
+    assert scores["status"].to_dict() == {
+        "good": "scored",
+        "good-repeat": "scored",
+        "missed": "scored",
+        "misplaced": "scored",
+        "no-spleen": "no_spleen",
+        "not-run": "not_run",
+        "scout": "scout",
+    }
+    assert scores.loc["good", "iou"] == pytest.approx(GOOD_IOU)
+    assert scores.loc["missed", "iou"] == scores.loc["misplaced", "iou"] == 0
+    assert scores.loc["missed", "message"] == "MONAI found nothing"
+    assert scores.loc["misplaced", "message"] == "MONAI marked the wrong place"
 
 
-def test_group_summary_counts_each_animal_once() -> None:
-    scores = pd.DataFrame(
-        {
-            "case_id": ["a1", "a2", "b1"],
-            "status": ["scored"] * 3,
-            "animal": ["A", "A", "B"],
-            "jaccard": [0.2, 0.4, 0.9],
-            "dice": [0.3, 0.5, 0.95],
-            "reference_volume_ml": [10.0, 10.0, 20.0],
-            "prediction_volume_ml": [5.0, 7.0, 19.0],
-            "intersection_ml": [3.0, 5.0, 18.0],
-            "union_ml": [12.0, 12.0, 21.0],
-        }
-    )
-    metric_table, _ = summarize_scores(scores, metrics=("jaccard",), group_col="animal")
-    row = metric_table.iloc[0]
-    assert row["unit"] == "animal" and row["n"] == 2
-    assert row["mean"] == pytest.approx((0.3 + 0.9) / 2)
+def test_each_animal_counts_once(study) -> None:
+    scores = score_cases(*study)
+    iou = summarize_metrics(scores).set_index("metric").loc["iou"]
+    # good and good-repeat average to one animal; missed and misplaced score 0.
+    assert iou["n_animals"] == 3
+    assert iou["mean"] == pytest.approx((GOOD_IOU / 2 + 0 + 0) / 3)
 
 
-def test_bootstrap_ci_is_deterministic_and_brackets_mean() -> None:
+def test_outcomes_count_each_kind_of_failure(study) -> None:
+    outcomes = summarize_outcomes(score_cases(*study)).set_index("outcome")["count"]
+    assert outcomes["series with a radiologist mask"] == 7
+    assert outcomes["series scored"] == 4
+    assert outcomes["animals scored"] == 3
+    assert outcomes["series where MONAI found nothing"] == 2
+    assert outcomes["series where MONAI marked the wrong place"] == 1
+    assert outcomes["series without a spleen where MONAI marked one"] == 1
+
+
+def test_groups_csv_wins_over_the_grid_rule(study, tmp_path) -> None:
+    groups = tmp_path / "case_groups.csv"
+    groups.write_text("case_id,animal_id\ngood,rex\nmissed,rex\ngood-repeat,fido\n")
+    animals = animal_ids(study[0], groups)
+    assert animals["good"] == animals["missed"] == "rex"
+    assert animals["good-repeat"] == "fido"
+    assert animals["misplaced"] == "misplaced"
+
+
+def test_bootstrap_interval_is_repeatable_and_contains_the_mean() -> None:
     values = np.linspace(0.2, 0.9, 15)
-    first = bootstrap_mean_ci(values, n_boot=2000, seed=1)
-    assert first == bootstrap_mean_ci(values, n_boot=2000, seed=1)
-    assert first[0] < values.mean() < first[1]
+    low, high = bootstrap_ci(values)
+    assert (low, high) == bootstrap_ci(values)
+    assert low < values.mean() < high
 
 
-def test_hd95_is_max_of_directed_percentiles() -> None:
-    reference = _cube(5, 12).astype(bool)
-    prediction = reference.copy()
-    # Distant 2x2x4 false-positive blob: 16 surface voxels, ~7% of the pred->ref set
-    # (moves its 95th percentile) but ~3.5% of the pooled set (would not move a pooled
-    # 95th percentile). So this separates the directed-max convention from pooling.
-    prediction[15:17, 15:17, 15:19] = True
-    metrics = binary_metrics(reference, prediction, (1.0, 1.0, 1.0), case_id="fp")
-    assert metrics.hausdorff95_mm > 4.0
-    assert metrics.intersection_ml == pytest.approx(reference.sum() / 1000)
+def test_empty_study_does_not_crash(tmp_path) -> None:
+    scores = score_cases(tmp_path, tmp_path, tmp_path)
+    assert scores.empty
+    assert summarize_outcomes(scores)["count"].sum() == 0
+    assert (summarize_metrics(scores)["n_animals"] == 0).all()
 
 
-def test_overlays_render_and_save(study, tmp_path: Path) -> None:
-    ct, ref, pred = study
-    figure = case_overlay_figure(
-        "good", ct / "good.nii.gz", ref / "good.nii.gz", pred / "good.nii.gz",
-        scores={"jaccard": 0.6, "dice": 0.75},
-    )
-    assert len(figure.axes) == 3
+def test_figures_are_saved(study, tmp_path) -> None:
+    scores = score_cases(*study)
+    saved = save_case_overlays(scores, *study, tmp_path / "overlays")
+    assert set(saved) == set(scores["case_id"]) - {"scout"}
+    assert all(path.stat().st_size for path in saved.values())
+    study_figure(scores).savefig(tmp_path / "study.png")
+    study_figure(pd.DataFrame(columns=scores.columns)).savefig(tmp_path / "empty.png")
 
-    scores = score_cases(ct, ref, pred, progress=False)
-    written = save_case_overlays(scores, ct, ref, pred, tmp_path / "png", progress=False)
-    by_case = written.set_index("case_id")
-    assert by_case.loc["scout", "error"] == "skipped"
-    for case in ("good", "empty", "notrun"):
-        assert Path(by_case.loc[case, "png"]).is_file()
+
+def test_run_info_records_versions(tmp_path) -> None:
+    write_run_info(tmp_path, tmp_path / "run_info.json", note="test")
+    info = json.loads((tmp_path / "run_info.json").read_text())
+    assert info["note"] == "test" and "numpy" in info["packages"]

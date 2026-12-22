@@ -1,239 +1,171 @@
-"""Score every case against radiologist masks and summarise performance across the model.
+"""Score every case, then summarise how the model does across animals.
 
-Every CT that has a radiologist mask gets a row, including failures. An empty MONAI
-prediction is a model failure and is scored (Dice = IoU = 0, surface distances = inf);
-errors such as geometry mismatches are kept as ``status="error"`` rows and counted in
-the summary rather than silently dropped.
+Two rules keep the numbers honest:
+
+- Failures count. An empty or misplaced MONAI mask scores IoU = Dice = 0.
+- Each animal counts once. Several scans of one dog are averaged before summarising,
+  because repeat scans are not independent evidence.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import csv
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, fields
 from pathlib import Path
 
 import nibabel as nib
 import numpy as np
 import pandas as pd
 
-from spleen_segmenter.evaluation import evaluate_case, pair_cases
+from spleen_segmenter.evaluation import Metrics, evaluate_case
+from spleen_segmenter.images import is_volumetric, list_nifti_cases, same_grid
 
-SUMMARY_METRICS: tuple[str, ...] = (
-    "jaccard",
-    "dice",
-    "precision",
-    "recall",
-    "hausdorff95_mm",
-    "assd_mm",
-    "volume_bias_percent",
-)
-# Spleen is several centimetres in every axis; fewer slices than this is a scout/localizer.
-MIN_SLICES_FOR_VOLUME = 16
+METRIC_NAMES = [field.name for field in fields(Metrics)]
+SUMMARY_METRICS = [name for name in METRIC_NAMES if not name.endswith("_ml")]
 
 
-def is_volumetric(ct_path: str | Path, *, min_slices: int = MIN_SLICES_FOR_VOLUME) -> bool:
-    shape = nib.load(str(ct_path)).shape
-    return len(shape) == 3 and min(shape) >= min_slices
+def animal_ids(ct_dir: str | Path, groups_csv: str | Path | None = None) -> dict[str, str]:
+    """Say which animal each CT series belongs to.
+
+    ``groups_csv`` (columns ``case_id,animal_id``) is the reliable source. CTs it does
+    not list are grouped only when they share an identical voxel grid, which means one
+    scanning session, such as before and after contrast. That misses repeat visits.
+    """
+    known: dict[str, str] = {}
+    if groups_csv and Path(groups_csv).is_file():
+        with Path(groups_csv).open(newline="", encoding="utf-8-sig") as stream:
+            known = {row["case_id"]: row["animal_id"] for row in csv.DictReader(stream)}
+
+    animals: dict[str, str] = {}
+    seen: list[tuple[nib.Nifti1Image, str]] = []
+    for case_id, path in list_nifti_cases(ct_dir).items():
+        image = nib.load(path)
+        if case_id in known:
+            animals[case_id] = known[case_id]
+        else:
+            twin = next((animal for other, animal in seen if same_grid(image, other)), None)
+            animals[case_id] = twin or case_id
+        seen.append((image, animals[case_id]))
+    return animals
 
 
 def score_cases(
     ct_dir: str | Path,
-    reference_dir: str | Path,
-    prediction_dir: str | Path,
+    radiologist_dir: str | Path,
+    monai_dir: str | Path,
     *,
-    allow_resample: bool = False,
-    progress: bool = True,
+    groups_csv: str | Path | None = None,
+    workers: int = 4,
 ) -> pd.DataFrame:
-    """Return one row per CT with a radiologist mask.
+    """Return one row per radiologist mask.
 
-    ``status`` is ``scored``, ``not_run`` (no prediction file: inference was not run,
-    which is a pipeline gap, not a model result), ``non_volumetric`` (scout/localizer),
-    ``reference_empty`` (no spleen in the radiologist mask; metrics are kept but the
-    case is left out of overlap summaries), or ``error`` (with ``message``).
+    ``status`` says what happened:
+
+    - ``scored``: both masks were compared. ``message`` flags an empty or misplaced one.
+    - ``no_spleen``: the radiologist drew nothing, so overlap is undefined.
+    - ``not_run``: MONAI has not been run on this CT yet.
+    - ``scout``: the series is a localizer, not a CT volume.
+    - ``error``: the files could not be compared; see ``message``.
     """
-    pairing = pair_cases(ct_dir, reference_dir, prediction_dir)
-    rows: list[dict[str, object]] = []
-    for index, case in enumerate(pairing.cases, start=1):
-        if progress:
-            print(f"score {index}/{len(pairing.cases)}  {case.case_id}", flush=True)
-        base: dict[str, object] = {"case_id": case.case_id, "message": ""}
+    cts, monai = list_nifti_cases(ct_dir), list_nifti_cases(monai_dir)
+    animals = animal_ids(ct_dir, groups_csv)
+
+    def score(item: tuple[str, Path]) -> dict[str, object]:
+        case_id, radiologist_path = item
+        row = {"case_id": case_id, "animal_id": animals.get(case_id, case_id)}
         try:
-            if not is_volumetric(case.ct_path):
-                rows.append({**base, "status": "non_volumetric",
-                             "message": "CT has too few slices (scout/localizer?)"})
-                continue
-            if case.prediction_path is None:
-                rows.append({**base, "status": "not_run", "message": "no MONAI prediction file"})
-                continue
-            metrics, _, _ = evaluate_case(
-                case.case_id,
-                case.reference_path,
-                case.prediction_path,
-                allow_resample=allow_resample,
-            )
-            row = {**base, "status": "scored", **metrics.to_dict()}
-            if metrics.reference_volume_ml == 0:
-                # No spleen in the reference: overlap is undefined (both empty would
-                # give IoU 1, a prediction would give IoU 0). Report it as detection.
-                row["status"] = "reference_empty"
-                row["message"] = (
-                    "radiologist mask is empty; MONAI "
-                    + ("also empty" if metrics.prediction_volume_ml == 0
-                       else f"predicted {metrics.prediction_volume_ml:.1f} ml (false positive)")
-                )
-            elif metrics.prediction_volume_ml == 0:
-                row["message"] = "MONAI prediction is empty"
-            rows.append(row)
-        except Exception as exc:  # keep going; the failure is reported, not hidden
-            rows.append({**base, "status": "error", "message": str(exc)})
-    frame = pd.DataFrame(rows)
-    if frame.empty:
-        return pd.DataFrame(columns=["case_id", "status", "message", *SUMMARY_METRICS])
-    leading = ["case_id", "status", "jaccard", "dice"]
-    ordered = [c for c in leading if c in frame] + [c for c in frame if c not in leading]
-    return frame[ordered]
+            if case_id not in cts:
+                return {**row, "status": "error", "message": "no CT for this mask"}
+            if not is_volumetric(cts[case_id]):
+                return {**row, "status": "scout", "message": "too few slices"}
+            if case_id not in monai:
+                return {**row, "status": "not_run", "message": "no MONAI mask yet"}
+            metrics = evaluate_case(radiologist_path, monai[case_id])
+        except Exception as exc:  # one bad case must not stop the others
+            return {**row, "status": "error", "message": str(exc)}
+        status, message = "scored", ""
+        if metrics.radiologist_ml == 0:
+            status, message = "no_spleen", f"MONAI marked {metrics.monai_ml:.1f} ml"
+        elif metrics.monai_ml == 0:
+            message = "MONAI found nothing"
+        elif metrics.iou == 0:
+            message = "MONAI marked the wrong place"
+        return {**row, "status": status, "message": message, **asdict(metrics)}
+
+    with ThreadPoolExecutor(workers) as pool:
+        rows = list(pool.map(score, list_nifti_cases(radiologist_dir).items()))
+    return pd.DataFrame(rows, columns=["case_id", "animal_id", "status", "message", *METRIC_NAMES])
 
 
-def bootstrap_mean_ci(
-    values: Sequence[float] | np.ndarray,
-    *,
-    n_boot: int = 10_000,
-    confidence: float = 0.95,
-    seed: int = 0,
-) -> tuple[float, float]:
-    """Percentile bootstrap CI for the mean. Deterministic for a given seed."""
-    data = np.asarray(values, dtype=float)
-    if data.size == 0:
+def scores_per_animal(scores: pd.DataFrame) -> pd.DataFrame:
+    """Average the scored cases of each animal, so every animal counts once."""
+    scored = scores[scores["status"] == "scored"]
+    return scored.groupby("animal_id")[METRIC_NAMES].mean()
+
+
+def bootstrap_ci(values: np.ndarray, *, resamples: int = 10_000) -> tuple[float, float]:
+    """95% percentile bootstrap interval for the mean (fixed seed, so repeatable)."""
+    if len(values) < 2:
         return float("nan"), float("nan")
-    if data.size == 1:
-        return float(data[0]), float(data[0])
-    rng = np.random.default_rng(seed)
-    means = rng.choice(data, size=(n_boot, data.size), replace=True).mean(axis=1)
-    alpha = (1.0 - confidence) / 2.0
-    low, high = np.quantile(means, [alpha, 1.0 - alpha])
+    draws = np.random.default_rng(0).choice(values, size=(resamples, len(values)))
+    low, high = np.percentile(draws.mean(axis=1), [2.5, 97.5])
     return float(low), float(high)
 
 
-def _describe(values: pd.Series, *, n_boot: int, seed: int) -> dict[str, float | int]:
-    numeric = pd.to_numeric(values, errors="coerce").to_numpy(dtype=float)
-    present = numeric[~np.isnan(numeric)]
-    finite = present[np.isfinite(present)]
-    ci_low, ci_high = bootstrap_mean_ci(finite, n_boot=n_boot, seed=seed)
-    if present.size == 0:
-        stats = dict.fromkeys(("mean", "sd", "median", "q1", "q3", "min", "max"), float("nan"))
-    else:
-        # Median and quartiles keep inf values (an empty prediction is the worst case).
-        # Interpolating towards inf is meaningless, so with infs use the nearest
-        # observed value (on a finite stand-in to avoid inf - inf = NaN internally).
-        if finite.size == present.size:
-            quartiles = np.quantile(present, [0.25, 0.5, 0.75])
-        else:
-            big = np.finfo(float).max
-            quartiles = np.quantile(
-                np.clip(present, -big, big), [0.25, 0.5, 0.75], method="nearest"
-            )
-            infinite = np.abs(quartiles) == big
-            quartiles = np.where(infinite, np.copysign(np.inf, quartiles), quartiles)
-        stats = {
-            "mean": float(finite.mean()) if finite.size else float("nan"),
-            "sd": float(finite.std(ddof=1)) if finite.size > 1 else float("nan"),
-            "median": float(quartiles[1]),
-            "q1": float(quartiles[0]),
-            "q3": float(quartiles[2]),
-            "min": float(present.min()),
-            "max": float(present.max()),
-        }
-    return {
-        "n": int(present.size),
-        "n_infinite": int(present.size - finite.size),
-        **stats,
-        "mean_ci95_low": ci_low,
-        "mean_ci95_high": ci_high,
-    }
+def summarize_metrics(scores: pd.DataFrame) -> pd.DataFrame:
+    """Per metric: number of animals, mean, SD, 95% CI, median, quartiles, and range.
 
-
-def summarize_scores(
-    scores: pd.DataFrame,
-    *,
-    metrics: Sequence[str] = SUMMARY_METRICS,
-    group_col: str | None = None,
-    n_boot: int = 10_000,
-    seed: int = 0,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Summarise per-case scores across the model.
-
-    Returns ``(metric_table, model_table)``:
-
-    - ``metric_table``: one row per metric with n, mean, SD, median [IQR], range and a
-      bootstrap 95% CI of the mean. Infinite surface distances (empty prediction)
-      are excluded from mean/SD/CI, counted in ``n_infinite``, and kept in the median.
-    - ``model_table``: case counts by status, pooled IoU/Dice over all scored voxels,
-      share of cases reaching IoU >= 0.5 / 0.7, and volume agreement (Bland-Altman).
-
-    With ``group_col`` (e.g. an animal ID when one dog contributed several series),
-    metrics are averaged within each group first so each animal counts once.
+    ``n_animals`` is smaller for precision and the surface distances, which exist only
+    where MONAI marked something. Read those next to the failure counts: a model that
+    finds few spleens can still have a good HD95 on the ones it finds.
     """
-    scored = scores[scores["status"] == "scored"].copy() if "status" in scores else scores
-    unit = "case"
-    if group_col is not None and not scored.empty:
-        if group_col not in scored:
-            raise KeyError(f"group_col {group_col!r} is not a column of scores")
-        numeric_cols = [
-            c for c in (*metrics, "intersection_ml", "union_ml",
-                        "reference_volume_ml", "prediction_volume_ml") if c in scored
-        ]
-        # inf (empty prediction) propagates to the animal's mean: worst case, kept.
-        scored = scored.groupby(group_col, as_index=False)[numeric_cols].mean()
-        unit = group_col
-
-    metric_rows = [
-        {"metric": name, "unit": unit, **_describe(scored[name], n_boot=n_boot, seed=seed)}
-        for name in metrics
-        if name in scored
-    ]
-    metric_table = pd.DataFrame(metric_rows)
-
-    status_counts = (
-        scores["status"].value_counts().to_dict() if "status" in scores else {}
-    )
-    false_positives = 0
-    if {"status", "prediction_volume_ml"} <= set(scores):
-        no_spleen = scores[scores["status"] == "reference_empty"]
-        volumes = pd.to_numeric(no_spleen["prediction_volume_ml"], errors="coerce")
-        false_positives = int((volumes > 0).sum())
-    model: dict[str, object] = {
-        "cases_with_reference": int(len(scores)),
-        "scored": int(status_counts.get("scored", 0)),
-        "errors": int(status_counts.get("error", 0)),
-        "not_run": int(status_counts.get("not_run", 0)),
-        "non_volumetric": int(status_counts.get("non_volumetric", 0)),
-        "reference_empty": int(status_counts.get("reference_empty", 0)),
-        "reference_empty_false_positive": false_positives,
-        "summary_unit": unit,
-        "summary_n": int(len(scored)),
-    }
-    if not scored.empty:
-        iou = pd.to_numeric(scored["jaccard"], errors="coerce")
-        model["empty_predictions"] = int(
-            (pd.to_numeric(scored["prediction_volume_ml"], errors="coerce") == 0).sum()
+    animals = scores_per_animal(scores)
+    rows = []
+    for name in SUMMARY_METRICS:
+        values = animals[name].dropna().to_numpy(dtype=float)
+        if not len(values):
+            rows.append({"metric": name, "n_animals": 0})
+            continue
+        low, high = bootstrap_ci(values)
+        q1, median, q3 = np.percentile(values, [25, 50, 75])
+        rows.append(
+            {
+                "metric": name,
+                "n_animals": len(values),
+                "mean": values.mean(),
+                "sd": values.std(ddof=1) if len(values) > 1 else float("nan"),
+                "ci95_low": low,
+                "ci95_high": high,
+                "median": median,
+                "q1": q1,
+                "q3": q3,
+                "min": values.min(),
+                "max": values.max(),
+            }
         )
-        model["share_iou_ge_0.5"] = float((iou >= 0.5).mean())
-        model["share_iou_ge_0.7"] = float((iou >= 0.7).mean())
-        if {"intersection_ml", "union_ml"} <= set(scored):
-            inter = float(scored["intersection_ml"].sum())
-            union = float(scored["union_ml"].sum())
-            ref = float(scored["reference_volume_ml"].sum())
-            pred = float(scored["prediction_volume_ml"].sum())
-            model["pooled_iou"] = inter / union if union else float("nan")
-            model["pooled_dice"] = 2 * inter / (ref + pred) if ref + pred else float("nan")
-        difference = (
-            pd.to_numeric(scored["prediction_volume_ml"], errors="coerce")
-            - pd.to_numeric(scored["reference_volume_ml"], errors="coerce")
-        ).dropna()
-        if len(difference) > 1:
-            bias = float(difference.mean())
-            sd = float(difference.std(ddof=1))
-            model["volume_bias_ml"] = bias
-            model["volume_loa_low_ml"] = bias - 1.96 * sd
-            model["volume_loa_high_ml"] = bias + 1.96 * sd
-    model_table = pd.DataFrame([{"measure": key, "value": value} for key, value in model.items()])
-    return metric_table, model_table
+    return pd.DataFrame(rows)
+
+
+def summarize_outcomes(scores: pd.DataFrame) -> pd.DataFrame:
+    """Count what happened: how many series were scored, and how MONAI failed."""
+    status = scores["status"]
+    scored = scores[status == "scored"]
+    empty = scored["monai_ml"] == 0
+    animals = scores_per_animal(scores)
+    no_spleen = scores[status == "no_spleen"]
+    counts = {
+        "series with a radiologist mask": len(scores),
+        "series scored": len(scored),
+        "animals scored": len(animals),
+        "series where MONAI found nothing": int(empty.sum()),
+        "series where MONAI marked the wrong place": int((~empty & (scored["iou"] == 0)).sum()),
+        "animals with IoU of at least 0.5": int((animals["iou"] >= 0.5).sum()),
+        "animals with IoU of at least 0.7": int((animals["iou"] >= 0.7).sum()),
+        "series without a spleen": len(no_spleen),
+        "series without a spleen where MONAI marked one": int((no_spleen["monai_ml"] > 0).sum()),
+        "not scored: MONAI not run": int((status == "not_run").sum()),
+        "not scored: scout": int((status == "scout").sum()),
+        "not scored: error": int((status == "error").sum()),
+    }
+    return pd.DataFrame(counts.items(), columns=["outcome", "count"])

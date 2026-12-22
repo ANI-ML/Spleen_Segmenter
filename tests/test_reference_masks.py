@@ -1,150 +1,117 @@
-from pathlib import Path
-
 import nibabel as nib
 import numpy as np
 import pytest
+from conftest import AFFINE, SHAPE, cube
 
-from spleen_segmenter.reference_masks import (
-    ingest_reference_masks,
-    match_sources,
-    select_label,
-)
+from spleen_segmenter.reference_masks import ingest_reference_masks, select_label
 
-# LPS-like CT grid with a flip and a non-zero origin, as dcm2niix often writes.
-CT_AFFINE = np.array(
-    [
-        [-0.7, 0.0, 0.0, 120.0],
-        [0.0, -0.7, 0.0, 95.0],
-        [0.0, 0.0, 1.25, -300.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-)
-SHAPE = (12, 10, 8)
+SPLEEN = cube(5, 9)
 
 
-def _save(path: Path, data: np.ndarray, affine: np.ndarray = CT_AFFINE) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    nib.save(nib.Nifti1Image(data, affine), path)
-    return path
+@pytest.fixture
+def study(tmp_path, save):
+    """An ``ingest`` function for a study with two CTs, and the folders it uses."""
+    other_grid = AFFINE.copy()
+    other_grid[2, 3] += 40
+    save(tmp_path / "ct/case-a.nii.gz", np.zeros(SHAPE, np.int16))
+    save(tmp_path / "ct/case-b.nii.gz", np.zeros(SHAPE, np.int16), other_grid)
+    (tmp_path / "incoming").mkdir()
+
+    def ingest(**options):
+        rows = ingest_reference_masks(
+            tmp_path / "incoming",
+            tmp_path / "ct",
+            tmp_path / "masks",
+            log_path=tmp_path / "log.csv",
+            **options,
+        )
+        return {row.source: row for row in rows}
+
+    return ingest, tmp_path / "incoming", tmp_path / "masks", other_grid
 
 
-def _spleen() -> np.ndarray:
-    mask = np.zeros(SHAPE, dtype=np.uint8)
-    mask[3:7, 2:5, 1:4] = 1
-    return mask
+def _stored(folder, case_id: str = "case-a") -> np.ndarray:
+    return np.asanyarray(nib.load(folder / f"{case_id}.nii.gz").dataobj)
 
 
-@pytest.fixture()
-def dirs(tmp_path: Path) -> tuple[Path, Path, Path]:
-    ct_dir, source, output = tmp_path / "ct", tmp_path / "incoming", tmp_path / "masks"
-    _save(ct_dir / "case-a.nii.gz", np.zeros(SHAPE, dtype=np.int16))
-    _save(ct_dir / "case-b.nii.gz", np.zeros(SHAPE, dtype=np.int16))
-    source.mkdir()
-    return ct_dir, source, output
+def test_mask_on_the_ct_grid_is_copied_as_zero_and_one(study, save) -> None:
+    ingest, incoming, masks, _ = study
+    save(incoming / "case-a.nii.gz", SPLEEN * 255)
+    row = ingest()["case-a.nii.gz"]
+    assert (row.status, row.action, row.label) == ("written", "copied", "255")
+    np.testing.assert_array_equal(_stored(masks), SPLEEN)
 
 
-def _written(output: Path, case_id: str) -> nib.Nifti1Image:
-    image = nib.load(output / f"{case_id}.nii.gz")
-    assert image.get_data_dtype() == np.uint8
-    np.testing.assert_allclose(image.affine, CT_AFFINE, atol=1e-5)
-    return image
+def test_files_match_by_suffix_or_folder_and_others_get_a_hint(study, save) -> None:
+    ingest, incoming, _, other_grid = study
+    save(incoming / "case-a_seg.nii.gz", SPLEEN)
+    save(incoming / "case-b/Segmentation.nii", SPLEEN, other_grid)
+    save(incoming / "rex.nii.gz", SPLEEN, other_grid)
+    rows = ingest()
+    assert rows["case-a_seg.nii.gz"].case_id == "case-a"
+    assert rows["case-b/Segmentation.nii"].case_id == "case-b"
+    assert rows["rex.nii.gz"].status == "unmatched"
+    assert "same voxel grid as case-b" in rows["rex.nii.gz"].message
 
 
-def test_exact_grid_is_copied_and_0_255_is_binarised(dirs) -> None:
-    ct_dir, source, output = dirs
-    _save(source / "case-a.nii.gz", _spleen() * 255)
-
-    rows = ingest_reference_masks(source, ct_dir, output)
-
-    assert [(r.case_id, r.status, r.action) for r in rows] == [("case-a", "written", "copied")]
-    data = np.asanyarray(_written(output, "case-a").dataobj)
-    np.testing.assert_array_equal(data, _spleen())
-    assert rows[0].voxels == int(_spleen().sum())
+def test_other_axis_order_is_rearranged_without_loss(study, save) -> None:
+    ingest, incoming, masks, _ = study
+    ras = nib.as_closest_canonical(nib.Nifti1Image(SPLEEN, AFFINE))
+    save(incoming / "case-a.nii.gz", np.asanyarray(ras.dataobj), ras.affine)
+    assert ingest()["case-a.nii.gz"].action == "reoriented"
+    np.testing.assert_array_equal(_stored(masks), SPLEEN)
 
 
-def test_names_match_by_export_suffix_and_by_folder(dirs) -> None:
-    ct_dir, source, _ = dirs
-    _save(source / "case-a_seg.nii.gz", _spleen())
-    _save(source / "case-b" / "Segmentation.nii", _spleen())
-    _save(source / "unrelated.nii.gz", _spleen())
-
-    matches, unmatched = match_sources(source, ["case-a", "case-b"])
-
-    assert sorted(matches) == ["case-a", "case-b"]
-    assert [p.name for p in unmatched] == ["unrelated.nii.gz"]
+def test_other_grid_is_refused_unless_resampling_is_allowed(study, save) -> None:
+    ingest, incoming, masks, _ = study
+    shifted = AFFINE.copy()
+    shifted[2, 3] += 0.7
+    save(incoming / "case-a.nii.gz", SPLEEN, shifted)
+    assert "geometry mismatch" in ingest()["case-a.nii.gz"].message
+    assert not (masks / "case-a.nii.gz").exists()
+    assert ingest(allow_resample=True)["case-a.nii.gz"].action == "resampled"
 
 
-def test_flipped_axis_order_is_reoriented_losslessly_in_world_space(dirs) -> None:
-    ct_dir, source, output = dirs
-    # Same grid stored with axis 0 reversed (RAS instead of LAS): flip data and affine.
-    flipped_affine = CT_AFFINE.copy()
-    flipped_affine[0, 0] *= -1
-    flipped_affine[0, 3] = CT_AFFINE[0, 3] + CT_AFFINE[0, 0] * (SHAPE[0] - 1)
-    _save(source / "case-a.nii.gz", _spleen()[::-1].copy(), flipped_affine)
+def test_corrected_masks_are_noticed_not_ignored(study, save) -> None:
+    ingest, incoming, masks, _ = study
+    source = save(incoming / "case-a.nii.gz", SPLEEN)
+    written = ingest()["case-a.nii.gz"]
+    again = ingest()["case-a.nii.gz"]
+    assert again.status == "unchanged" and again.volume_ml == written.volume_ml
 
-    rows = ingest_reference_masks(source, ct_dir, output)
-
-    assert rows[0].action == "reoriented"
-    np.testing.assert_array_equal(np.asanyarray(_written(output, "case-a").dataobj), _spleen())
-
-
-def test_multilabel_requires_explicit_label(dirs) -> None:
-    ct_dir, source, output = dirs
-    data = _spleen() * 3
-    data[0:2, 0:2, 0:2] = 5  # another organ
-    _save(source / "case-a.nii.gz", data)
-
-    (row,) = ingest_reference_masks(source, ct_dir, output)
-    assert row.status == "error" and "multi-label" in row.message
-
-    (row,) = ingest_reference_masks(source, ct_dir, output, label=3)
-    assert row.status == "written"
-    np.testing.assert_array_equal(np.asanyarray(_written(output, "case-a").dataobj), _spleen())
+    save(source, cube(5, 10))
+    assert "overwrite=True" in ingest()["case-a.nii.gz"].message
+    np.testing.assert_array_equal(_stored(masks), SPLEEN)
+    assert ingest(overwrite=True)["case-a.nii.gz"].status == "written"
+    np.testing.assert_array_equal(_stored(masks), cube(5, 10))
 
 
-def test_different_grid_errors_unless_resampling_opted_in(dirs) -> None:
-    ct_dir, source, output = dirs
-    shifted = CT_AFFINE.copy()
-    shifted[2, 3] += 5.0
-    _save(source / "case-a.nii.gz", _spleen(), shifted)
-
-    (row,) = ingest_reference_masks(source, ct_dir, output)
-    assert row.status == "error" and "geometry mismatch" in row.message
-    assert not (output / "case-a.nii.gz").exists()
-
-    (row,) = ingest_reference_masks(source, ct_dir, output, allow_resample=True)
-    assert (row.status, row.action) == ("written", "resampled")
-    assert "volume change" in row.message
+def test_two_masks_for_one_ct_are_refused(study, save) -> None:
+    ingest, incoming, _, _ = study
+    save(incoming / "case-a.nii.gz", SPLEEN)
+    save(incoming / "case-a_mask.nii.gz", SPLEEN)
+    (row,) = ingest().values()
+    assert row.status == "error" and "several masks" in row.message
 
 
-def test_existing_masks_are_kept_and_duplicates_are_reported(dirs) -> None:
-    ct_dir, source, output = dirs
-    _save(source / "case-a.nii.gz", _spleen())
-    _save(source / "case-a_mask.nii.gz", _spleen())
-    _save(source / "case-b.nii.gz", _spleen())
-    ingest_reference_masks(source, ct_dir, output)
-
-    rows = {r.case_id: r for r in ingest_reference_masks(source, ct_dir, output)}
-
-    assert rows["case-a"].status == "error" and "several masks" in rows["case-a"].message
-    assert rows["case-b"].status == "exists"
-
-
-def test_mapping_csv_assigns_names_and_labels(dirs, tmp_path: Path) -> None:
-    ct_dir, source, output = dirs
-    _save(source / "dog_17.nii.gz", _spleen() * 2)
+def test_mapping_csv_sets_case_and_label_and_reports_typos(study, save, tmp_path) -> None:
+    ingest, incoming, masks, _ = study
+    save(incoming / "rex.nii.gz", SPLEEN * 2 + cube(0, 3, 7))
     mapping = tmp_path / "map.csv"
-    mapping.write_text("mask_file,case_id,label\ndog_17.nii.gz,case-b,2\n", encoding="utf-8")
-    manifest = tmp_path / "reports" / "ingest.csv"
-
-    (row,) = ingest_reference_masks(
-        source, ct_dir, output, mapping_csv=mapping, manifest_path=manifest
-    )
-
-    assert (row.case_id, row.status, row.label_used) == ("case-b", "written", "2")
-    assert manifest.read_text(encoding="utf-8").startswith("case_id,source,status")
+    mapping.write_text("mask_file,case_id,label\nrex.nii.gz,case-a,2\nrxe.nii.gz,case-b,\n")
+    rows = ingest(mapping_csv=mapping)
+    assert rows["rex.nii.gz"].status == "written"
+    assert rows["rxe.nii.gz"].message == "mapped file not found"
+    np.testing.assert_array_equal(_stored(masks), SPLEEN)
 
 
-def test_select_label_rejects_probability_maps() -> None:
-    with pytest.raises(ValueError, match="fractional"):
-        select_label(np.array([0.0, 0.4, 1.0]), None)
+def test_label_rules() -> None:
+    with pytest.raises(ValueError, match="several labels"):
+        select_label(np.array([0, 1, 2]), None)
+    with pytest.raises(ValueError, match="not in this file"):
+        select_label(np.array([0, 1]), 3)
+    for bad_value in (0.4, np.nan, np.inf):
+        with pytest.raises(ValueError, match="fractional or NaN"):
+            select_label(np.array([0.0, 1.0, bad_value]), None)
+    # An empty mask means "no spleen", even when a label was asked for.
+    assert not select_label(np.zeros(4, np.uint8), 1)[0].any()

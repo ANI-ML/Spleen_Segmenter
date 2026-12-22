@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import csv
-import json
 import re
 import shutil
 import stat
 import subprocess
 import tempfile
+import warnings
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO
+from typing import Any
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -91,6 +91,8 @@ class OrthancClient:
     ) -> None:
         if bool(username) != bool(password):
             raise ValueError("Orthanc username and password must be supplied together")
+        if not base_url.startswith(("https://", "http://")):
+            raise ValueError("The Orthanc URL must begin with https:// or http://")
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
         self.session = requests.Session()
@@ -186,7 +188,13 @@ class OrthancClient:
         attempts.append({"Level": "Series", "Query": {"Modality": "CT"}, "Expand": True})
 
         last_error: Exception | None = None
-        for payload in attempts:
+        for number, payload in enumerate(attempts):
+            if number and extra:
+                warnings.warn(
+                    "Orthanc rejected the series filter, so ALL CT series are listed",
+                    stacklevel=2,
+                )
+                extra = {}
             try:
                 matches = self._request("POST", "/tools/find", json=payload).json()
             except RuntimeError as exc:
@@ -194,7 +202,12 @@ class OrthancClient:
                 continue
             if not isinstance(matches, list):
                 raise RuntimeError("Orthanc /tools/find did not return a list")
-            return self._records_from_find(matches, limit)
+            records = self._records_from_find(matches, limit)
+            if len(records) == limit:
+                warnings.warn(
+                    f"Reached the limit of {limit} series; there may be more", stacklevel=2
+                )
+            return records
         if last_error:
             raise last_error
         return []
@@ -222,6 +235,10 @@ class OrthancClient:
             if len(records) >= limit:
                 break
         return records
+
+    def animal_id(self, series_id: str) -> str:
+        """Orthanc's own ID for the animal: a one-way hash, not a name or record number."""
+        return str(self._request("GET", f"/series/{series_id}/patient").json()["ID"])
 
     def download_series_archive(
         self,
@@ -363,7 +380,50 @@ def import_series(
     return record
 
 
-def write_records_json(records: Iterable[ImportRecord], output: BinaryIO) -> None:
-    """Serialize non-identifying records for an approved local workflow."""
-    payload = [asdict(record) for record in records]
-    output.write(json.dumps(payload, indent=2).encode())
+def import_all(
+    client: OrthancClient,
+    series: Mapping[str, str],
+    ct_dir: str | Path,
+    data_dir: str | Path,
+) -> list[dict[str, str]]:
+    """Import ``{series ID: case ID}``, skipping CTs already on disk.
+
+    Also records which animal each case came from in ``case_groups.csv``, so that repeat
+    scans of one animal are not counted as separate animals.
+    """
+    data_dir = Path(data_dir)
+    results, animals = [], {}
+    for number, (series_id, name) in enumerate(series.items(), start=1):
+        case_id = safe_case_id(name)
+        print(f"[{number}/{len(series)}] importing {case_id}", flush=True)
+        status, message = "imported", ""
+        try:
+            animals[case_id] = client.animal_id(series_id)
+            import_series(
+                client,
+                series_id,
+                ct_dir,
+                case_id=case_id,
+                manifest_path=data_dir / "import_manifest.csv",
+            )
+        except FileExistsError:
+            status = "already imported"
+        except Exception as exc:  # one bad series must not stop the others
+            status, message = "failed", str(exc)
+        results.append({"case_id": case_id, "status": status, "message": message})
+    update_case_groups(animals, data_dir / "case_groups.csv")
+    return results
+
+
+def update_case_groups(animals: Mapping[str, str], path: str | Path) -> None:
+    """Add ``{case ID: animal ID}`` to a CSV, keeping the cases already listed."""
+    path = Path(path)
+    known: dict[str, str] = {}
+    if path.is_file():
+        with path.open(newline="", encoding="utf-8-sig") as stream:
+            known = {row["case_id"]: row["animal_id"] for row in csv.DictReader(stream)}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["case_id", "animal_id"])
+        writer.writerows(sorted({**animals, **known}.items()))
