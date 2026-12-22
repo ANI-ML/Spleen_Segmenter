@@ -9,7 +9,7 @@ import nibabel as nib
 import numpy as np
 from scipy import ndimage
 
-from spleen_segmenter.images import read_mask, same_grid
+from spleen_segmenter.images import grid_offset_mm, read_mask, same_grid
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +100,8 @@ def evaluate_case(radiologist_path: str | Path, monai_path: str | Path) -> Metri
     if not same_grid(radiologist_image, monai_image):
         raise ValueError(
             f"Geometry mismatch: radiologist mask {radiologist_image.shape} and MONAI mask "
-            f"{monai_image.shape} are not on the same voxel grid"
+            f"{monai_image.shape} are {grid_offset_mm(radiologist_image, monai_image):.2f} mm "
+            "apart (inf = different shapes)"
         )
     return binary_metrics(
         read_mask(radiologist_path),

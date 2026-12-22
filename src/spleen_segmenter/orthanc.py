@@ -237,7 +237,7 @@ class OrthancClient:
         return records
 
     def animal_id(self, series_id: str) -> str:
-        """Orthanc's own ID for the animal: a one-way hash, not a name or record number."""
+        """Orthanc's own ID for the animal: a hash (a pseudonym, not anonymous)."""
         return str(self._request("GET", f"/series/{series_id}/patient").json()["ID"])
 
     def download_series_archive(

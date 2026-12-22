@@ -25,7 +25,7 @@ import numpy as np
 from nibabel.orientations import io_orientation, ornt_transform
 from nibabel.processing import resample_from_to
 
-from spleen_segmenter.images import list_nifti_cases, nifti_stem, same_grid
+from spleen_segmenter.images import grid_offset_mm, list_nifti_cases, nifti_stem, same_grid
 
 # Endings that export tools and people add to the CT name, e.g. "<case_id>_seg".
 _EXPORT_SUFFIX = re.compile(
@@ -109,7 +109,8 @@ def align_to_ct(
         return reoriented, "reoriented"
     if not allow_resample:
         raise ValueError(
-            f"geometry mismatch: mask grid {mask.shape} is not the CT grid {ct.shape}. "
+            f"geometry mismatch: mask {mask.shape} and CT {ct.shape} are "
+            f"{grid_offset_mm(reoriented, ct):.2f} mm apart (inf = different shapes). "
             "Was it drawn on this CT series? Allow resampling only after checking by eye"
         )
     return resample_from_to(mask, (ct.shape, ct.affine), order=0), "resampled"

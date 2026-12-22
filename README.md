@@ -65,6 +65,9 @@ with `OVERWRITE_MASKS = True`.
 The notebook's Methods section lists the model's processing steps, and its last section
 is a checklist to go through before reporting results.
 
+Slice numbers in the figures count from the patient's left, back, and tail end, so they can
+differ from the numbers in 3D Slicer or ITK-SNAP.
+
 ## Code map
 
 | Module | Job |
@@ -86,9 +89,10 @@ Run `pytest` and `ruff check .` before committing.
 ## Privacy
 
 This repository is public. Never commit scans, masks, reports, credentials, or notebook
-outputs; clear the outputs first. Case and animal IDs are Orthanc's one-way hashes, not
-names or record numbers. The radiologists' file names may identify a patient, and they
-appear in the step 4 output and in `reports/`.
+outputs; clear the outputs first. Case and animal IDs are Orthanc's hashes of DICOM IDs.
+They are pseudonyms, not anonymous: a short record number could be guessed from its hash.
+The radiologists' file names may also identify a patient, and they appear in the step 4
+output and in `reports/`.
 
 ## Acknowledgments
 

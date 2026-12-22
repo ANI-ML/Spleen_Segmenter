@@ -5,9 +5,13 @@ from spleen_segmenter.config import Settings
 
 def test_printing_settings_never_shows_the_login(tmp_path) -> None:
     settings = replace(
-        Settings.from_env(tmp_path), orthanc_username="vet-user", orthanc_password="hunter2"
+        Settings.from_env(tmp_path),
+        orthanc_url="https://orthanc.example.org",
+        orthanc_username="vet-user",
+        orthanc_password="hunter2",
     )
-    assert "hunter2" not in repr(settings) and "vet-user" not in repr(settings)
+    for private in ("orthanc.example.org", "vet-user", "hunter2"):
+        assert private not in repr(settings)
 
 
 def test_folders_come_from_the_environment(tmp_path, monkeypatch) -> None:

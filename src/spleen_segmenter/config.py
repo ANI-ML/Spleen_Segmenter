@@ -29,7 +29,7 @@ def _as_seconds(name: str, default: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    """Folders and service addresses. Printing it never shows the login."""
+    """Folders and service addresses. Printing it never shows the Orthanc server or login."""
 
     ct_dir: Path
     radiologist_source_dir: Path | None
@@ -38,9 +38,9 @@ class Settings:
     report_dir: Path
     monai_label_url: str
     monai_label_timeout_seconds: int
-    orthanc_url: str
     orthanc_verify_tls: bool
     orthanc_timeout_seconds: int
+    orthanc_url: str = field(repr=False)
     orthanc_username: str = field(repr=False)
     orthanc_password: str = field(repr=False)
 

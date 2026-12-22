@@ -60,17 +60,22 @@ def is_volumetric(ct_path: str | Path) -> bool:
     return len(shape) == 3 and min(shape) >= MIN_SLICES
 
 
-def same_grid(first: nib.Nifti1Image, second: nib.Nifti1Image) -> bool:
-    """True when two images share a shape and every voxel sits in the same place.
+def grid_offset_mm(first: nib.Nifti1Image, second: nib.Nifti1Image) -> float:
+    """Largest distance between matching corners of two images (inf if shapes differ).
 
-    Comparing corner positions, not raw affine numbers, keeps the tolerance in mm: a
-    tiny spacing error would otherwise add up unnoticed over hundreds of slices.
+    Corners show the error in mm, including tiny spacing errors that add up over
+    hundreds of slices and are easy to miss in the raw affine numbers.
     """
     if first.shape != second.shape:
-        return False
+        return float("inf")
     corners = np.array([(*c, 1) for c in product(*((0, n - 1) for n in first.shape[:3]))])
     offsets = corners @ (first.affine - second.affine).T
-    return bool(np.linalg.norm(offsets[:, :3], axis=1).max() <= SAME_GRID_TOLERANCE_MM)
+    return float(np.linalg.norm(offsets[:, :3], axis=1).max())
+
+
+def same_grid(first: nib.Nifti1Image, second: nib.Nifti1Image) -> bool:
+    """True when two images share a shape and every voxel sits in the same place."""
+    return grid_offset_mm(first, second) <= SAME_GRID_TOLERANCE_MM
 
 
 def read_mask(path: str | Path) -> np.ndarray:
